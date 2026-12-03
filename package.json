@@ -1,0 +1,35 @@
+{
+  "name": "generic-crm-backend",
+  "version": "1.0.0",
+  "description": "Configurable, industry-agnostic CRM backend (custom pipelines, custom fields, saved filters, AI features with editable prompts).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "seed": "node scripts/seed.js",
+    "seed:test": "node scripts/seed-test-users.js",
+    "check": "node scripts/check-syntax.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1019.0",
+    "@aws-sdk/s3-request-presigner": "^3.1176.0",
+    "axios": "^1.14.0",
+    "bcryptjs": "^3.0.3",
+    "compression": "^1.8.2",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^8.16.1",
+    "multer": "^2.0.2",
+    "node-cron": "^4.2.1",
+    "openai": "^6.19.0",
+    "pdfkit": "^0.18.0",
+    "socket.io": "^4.8.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.10"
+  }
+}
