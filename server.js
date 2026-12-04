@@ -9,14 +9,23 @@ const jwt = require("jsonwebtoken");
 const { Server: SocketServer } = require("socket.io");
 
 // ── Fail fast on unsafe configuration ───────────────────────────────────────
-if (!env.mongoUri) { console.error("❌ MONGO_URI is not set. Copy .env.example to .env and fill it in."); process.exit(1); }
+// No MONGO_URI at all = a brand-new installation: start in first-run setup mode (the browser wizard asks for the
+// database, generates strong secrets and creates the admin). Everything else keeps failing fast as before.
+const freshInstall = !env.mongoUri;
 if (!env.jwtSecret || env.jwtSecret.length < 16 || /change-me/i.test(env.jwtSecret)) {
-  if (env.isProd) { console.error("❌ JWT_SECRET must be a long random string in production."); process.exit(1); }
-  console.warn("⚠️  JWT_SECRET is weak/unset — fine for local development only.");
-  if (!env.jwtSecret) env.jwtSecret = "dev-only-insecure-secret";
+  if (freshInstall) {
+    // the wizard replaces this with a persisted strong secret before anyone can sign in
+    if (!env.jwtSecret) env.jwtSecret = require("crypto").randomBytes(32).toString("hex");
+  } else {
+    if (env.isProd) { console.error("❌ JWT_SECRET must be a long random string in production."); process.exit(1); }
+    console.warn("⚠️  JWT_SECRET is weak/unset — fine for local development only.");
+    if (!env.jwtSecret) env.jwtSecret = "dev-only-insecure-secret";
+  }
 }
 
 const { GroupMessage, User } = require("./models");
+const setup = require("./services/setup");
+const boot = require("./services/boot");
 const realtime = require("./services/realtime");
 const { auth, requireAdmin } = require("./middleware/auth");
 const wa = require("./integrations/whatsapp");
@@ -26,27 +35,35 @@ const server = http.createServer(app);
 app.set("trust proxy", 1);
 
 // ── Middleware ──────────────────────────────────────────────────────────────
-const allowAll = env.corsOrigins.includes("*");
-const corsOptions = {
-  origin: allowAll ? true : env.corsOrigins,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "x-api-key"],
-  credentials: !allowAll,
+// Evaluated per request so allowed origins can be changed live from Settings → Connectors.
+const corsDelegate = (req, cb) => {
+  const allowAll = env.corsOrigins.includes("*");
+  cb(null, {
+    // While the first-run wizard is open the front-end's address is not known yet, so it is accepted from anywhere
+    // (the setup endpoints are protected by the setup code instead); the wizard then saves it to the allowed list.
+    origin: allowAll || !setup.isReady() ? true : env.corsOrigins,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-api-key"],
+    credentials: !allowAll,
+  });
 };
-app.use(cors(corsOptions));
-app.options("*", cors(corsOptions));
+app.use(cors(corsDelegate));
+app.options("*", cors(corsDelegate));
 app.use(compression());
 app.use(cookieParser());
 // rawBody is kept for Meta webhook signature verification
 app.use(express.json({ limit: "5mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true }));
 
-app.get("/health", (req, res) => res.json({ ok: true, db: mongoose.connection.readyState === 1, ai: env.hasOpenAI, whatsapp: wa.isConfigured(), time: new Date() }));
+app.get("/health", (req, res) => res.json({ ok: true, db: mongoose.connection.readyState === 1, ai: env.hasOpenAI, whatsapp: wa.isConfigured(), setup: setup.phase(), time: new Date() }));
 
 // ── Routes ──────────────────────────────────────────────────────────────────
+app.use(setup.gate);                        // until the first-run wizard is finished only /health and /setup/* answer
+app.use(require("./routes/setup"));
 app.use(require("./routes/auth"));
 app.use(require("./routes/staff"));
 app.use(require("./routes/settings"));
+app.use("/connectors", auth, requireAdmin, require("./routes/connectors")); // paste API keys / DB URL / office location in the UI
 app.use(require("./routes/leads"));
 app.use(require("./routes/revenue"));
 app.use(require("./routes/reports"));
@@ -80,7 +97,10 @@ app.use((err, req, res, next) => {
 });
 
 // ── Realtime (team chat + notifications) ────────────────────────────────────
-const io = new SocketServer(server, { cors: { origin: allowAll ? true : env.corsOrigins, methods: ["GET", "POST"], credentials: !allowAll } });
+const io = new SocketServer(server, { cors: {
+  origin: (origin, cb) => cb(null, !origin || env.corsOrigins.includes("*") || env.corsOrigins.includes(origin)),
+  methods: ["GET", "POST"], credentials: !env.corsOrigins.includes("*"),
+} });
 realtime.setIo(io);
 io.use((socket, next) => {
   try {
@@ -105,21 +125,23 @@ io.on("connection", (socket) => {
 });
 
 // ── Boot ────────────────────────────────────────────────────────────────────
-mongoose.set("strictQuery", false);
 process.on("unhandledRejection", (r) => console.error("⚠️ Unhandled rejection:", r?.message || r));
 
-// Node's built-in resolver (c-ares) can refuse SRV lookups behind some Windows/ISP/VPN DNS setups
-// ("querySrv ECONNREFUSED"). For mongodb+srv:// URIs, use public resolvers (override via DNS_SERVERS).
-if (/^mongodb\+srv:/i.test(env.mongoUri)) {
-  const servers = (process.env.DNS_SERVERS || "8.8.8.8,1.1.1.1").split(",").map((s) => s.trim()).filter(Boolean);
-  try { require("dns").setServers(servers); } catch (e) { console.warn("⚠️ Could not set DNS servers:", e.message); }
+if (freshInstall) {
+  // First run: listen right away so the browser wizard can ask for the database; the rest starts once it is connected.
+  setup.setPhase("needs-db");
+  server.listen(env.port, () => setup.announce(env.port));
+} else {
+  boot.connect()
+    .then(async () => {
+      console.log("✅ Connected to MongoDB");
+      await boot.startServices();
+      // No admin yet (and none to create from ADMIN_* in .env) → the wizard creates it.
+      setup.setPhase((await User.exists({ role: "admin" })) ? "ready" : "needs-admin");
+      server.listen(env.port, () => {
+        console.log(`🚀 Generic CRM API on http://localhost:${env.port}  (AI: ${env.hasOpenAI ? "on" : "off"}, WhatsApp: ${wa.isConfigured() ? "on" : "off"})`);
+        if (!setup.isReady()) setup.announce(env.port);
+      });
+    })
+    .catch((e) => { console.error("❌ MongoDB connection failed:", e.message); process.exit(1); });
 }
-
-mongoose.connect(env.mongoUri, { serverSelectionTimeoutMS: 30000 })
-  .then(async () => {
-    console.log("✅ Connected to MongoDB");
-    await require("./scripts/seed").bootstrap();
-    require("./jobs").start();
-    server.listen(env.port, () => console.log(`🚀 Generic CRM API on http://localhost:${env.port}  (AI: ${env.hasOpenAI ? "on" : "off"}, WhatsApp: ${wa.isConfigured() ? "on" : "off"})`));
-  })
-  .catch((e) => { console.error("❌ MongoDB connection failed:", e.message); process.exit(1); });

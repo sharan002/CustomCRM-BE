@@ -14,7 +14,7 @@ async function bootstrap() {
   const admins = await User.countDocuments({ role: "admin" });
   if (!admins) {
     if (!env.admin.password) {
-      console.warn("⚠️  No admin exists and ADMIN_PASSWORD is not set — set ADMIN_* in .env and restart to create the first admin.");
+      console.warn("⚠️  No admin exists yet — open the CRM in your browser and the setup wizard will create it (or set ADMIN_* in .env and restart).");
       return;
     }
     await User.create({

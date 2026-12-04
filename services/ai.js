@@ -3,13 +3,16 @@ const env = require("../config/env");
 const { getSettings } = require("./settings");
 
 let client = null;
+let clientSig = "";
 function getClient() {
   if (!env.hasOpenAI) {
-    const e = new Error("AI is not configured. Set OPENAI_API_KEY in the backend .env file.");
+    const e = new Error("AI is not configured. Add your OpenAI API key in Settings → Connectors.");
     e.status = 503;
     throw e;
   }
-  if (!client) client = new OpenAI({ apiKey: env.openai.apiKey });
+  // Rebuilt when the key / endpoint changes so a key pasted in Settings → Connectors works immediately.
+  const sig = `${env.openai.apiKey}|${process.env.OPENAI_BASE_URL || ""}`;
+  if (!client || sig !== clientSig) { client = new OpenAI({ apiKey: env.openai.apiKey }); clientSig = sig; }
   return client;
 }
 

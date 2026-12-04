@@ -150,7 +150,8 @@ function sanitizePatch(p = {}) {
 // Public (non-secret) view for the front-end bootstrap.
 function publicView(s) {
   const { ai, ...rest } = s;
-  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining } };
+  // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
+  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining }, timezone: env.timezone };
 }
 
 module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, publicView, slug, env };

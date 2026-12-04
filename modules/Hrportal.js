@@ -28,15 +28,21 @@ let PutObjectCommand = null;
 let GetObjectCommand = null;
 let DeleteObjectCommand = null;
 let s3InitTried = false;
+let s3Sig = "";
 
+// The client is rebuilt whenever the region / AWS keys change, so credentials saved in
+// Settings → Connectors take effect immediately (the AWS SDK reads them when the client is created).
 function getS3() {
-  if (s3InitTried) return s3Client;
+  const sig = [process.env.S3_REGION, process.env.AWS_ACCESS_KEY_ID, process.env.AWS_SECRET_ACCESS_KEY].join("|");
+  if (s3InitTried && sig === s3Sig) return s3Client;
   s3InitTried = true;
+  s3Sig = sig;
   try {
     const aws = require("@aws-sdk/client-s3");
     PutObjectCommand = aws.PutObjectCommand;
     GetObjectCommand = aws.GetObjectCommand;
     DeleteObjectCommand = aws.DeleteObjectCommand;
+    if (s3Client && s3Client.destroy) s3Client.destroy();
     s3Client = new aws.S3Client({ region: process.env.S3_REGION || "us-east-1" });
   } catch (err) {
     console.warn("[HrPortal] AWS SDK unavailable:", err.message || err);
@@ -45,24 +51,24 @@ function getS3() {
   return s3Client;
 }
 
-const S3_BUCKET = process.env.S3_BUCKET;
+const s3Bucket = () => process.env.S3_BUCKET;
 
 async function s3Upload(buffer, key, contentType) {
   const client = getS3();
-  if (!client || !S3_BUCKET) {
+  if (!client || !s3Bucket()) {
     return { uploaded: false, error: "S3 is not configured on the server" };
   }
   await client.send(
-    new PutObjectCommand({ Bucket: S3_BUCKET, Key: key, Body: buffer, ContentType: contentType })
+    new PutObjectCommand({ Bucket: s3Bucket(), Key: key, Body: buffer, ContentType: contentType })
   );
   return { uploaded: true, key };
 }
 
 async function s3Delete(key) {
   const client = getS3();
-  if (!client || !S3_BUCKET || !key) return;
+  if (!client || !s3Bucket() || !key) return;
   try {
-    await client.send(new DeleteObjectCommand({ Bucket: S3_BUCKET, Key: key }));
+    await client.send(new DeleteObjectCommand({ Bucket: s3Bucket(), Key: key }));
   } catch (err) {
     console.warn(`[HrPortal] S3 delete failed for "${key}":`, err.message || err);
   }
@@ -70,8 +76,8 @@ async function s3Delete(key) {
 
 async function s3GetStream(key) {
   const client = getS3();
-  if (!client || !S3_BUCKET) throw new Error("S3 is not configured on the server");
-  const out = await client.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: key }));
+  if (!client || !s3Bucket()) throw new Error("S3 is not configured on the server");
+  const out = await client.send(new GetObjectCommand({ Bucket: s3Bucket(), Key: key }));
   return out; // out.Body is a Node Readable stream in the v3 SDK
 }
 

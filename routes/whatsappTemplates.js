@@ -7,6 +7,18 @@ const { syncTemplatesFromMeta } = require('../connectors/whatsapp/sync');
 const { getWaConfig, metaGraphGet, graphPost, graphDelete, uploadHeaderMedia, sendTemplateMessage } = require('../connectors/whatsapp/graph');
 const { validateTemplatePayload } = require('../connectors/whatsapp/templateValidator');
 
+// Billing currency of the connected WhatsApp account (cached 1h, per account) so analytics are not mislabelled as INR.
+let _waCurrency = { id: '', v: '', at: 0 };
+async function wabaCurrency() {
+  try {
+    const { wabaId } = getWaConfig();
+    if (_waCurrency.id === wabaId && _waCurrency.v && Date.now() - _waCurrency.at < 3600 * 1000) return _waCurrency.v;
+    const r = await metaGraphGet(`${wabaId}?fields=currency`);
+    if (r && r.currency) _waCurrency = { id: wabaId, v: r.currency, at: Date.now() };
+    return _waCurrency.id === wabaId ? _waCurrency.v : '';
+  } catch { return ''; } // keep the default currency
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 16 * 1024 * 1024 }, // 16MB max
@@ -913,7 +925,7 @@ router.get('/:id/analytics', requireAdmin, async (req, res) => {
         startDate: sDate,
         endDate: eDate,
       },
-      analytics: analyticsData,
+      analytics: { ...analyticsData, currency: (await wabaCurrency()) || analyticsData.currency },
       analyticsError: analyticsError || undefined,
     });
   } catch (err) {

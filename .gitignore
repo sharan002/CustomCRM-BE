@@ -21,6 +21,9 @@ coverage/
 .env
 .env.local
 .env.*.local
+# written by Settings -> Connectors (safety copy of .env; contains secrets)
+.env.bak
+.env.tmp
 
 # Build output
 dist/
