@@ -9,7 +9,6 @@ const C = require("../services/connectors");
 const T = require("../services/connectorTests");
 const { rateLimit } = require("../middleware/auth");
 
-const DEFAULT_CORS = "http://localhost:5173";
 const labelOf = (group, key) => group.fields.find((f) => f.key === key)?.label || key;
 
 router.get("/", (req, res) => res.json({ success: true, groups: C.catalog(), meta: C.meta() }));
@@ -17,28 +16,46 @@ router.get("/", (req, res) => res.json({ success: true, groups: C.catalog(), met
 // Cross-field rules that a single-field validator cannot express.
 async function groupCheck(group, { set, del }, req) {
   const after = (k) => (k in set ? set[k] : del.includes(k) ? "" : C.effective(k));
+  const changed = (...keys) => keys.some((k) => k in set || del.includes(k));
+  const tenantId = require("../services/tenancy").currentTenant().id;
+  const routing = require("../services/routing");
+  const graph = require("../services/metaGraph");
 
-  if (group.id === "database") {
-    if (del.includes("MONGO_URI")) return "The database connection string cannot be removed.";
-    if (set.MONGO_URI) {
-      const t = await T.runTest("database", (k) => (k in set ? set[k] : C.effective(k)));
-      if (!t.ok) return `Not saved — the connection test failed: ${t.message}`;
-    }
-  }
-  if (group.id === "general" && ("CORS_ORIGINS" in set || del.includes("CORS_ORIGINS"))) {
-    const list = (set.CORS_ORIGINS || DEFAULT_CORS).split(",").map((s) => s.trim());
-    const origin = req.get("origin");
-    if (origin && !list.includes("*") && !list.includes(origin)) return `Not saved — that would lock you out. This CRM is open at ${origin}, so it must be in the list.`;
-  }
-  if (group.id === "attendance" && ("OFFICE_LAT" in set || "OFFICE_LNG" in set || del.includes("OFFICE_LAT") || del.includes("OFFICE_LNG"))) {
+  if (group.id === "attendance" && changed("OFFICE_LAT", "OFFICE_LNG")) {
     if (!!after("OFFICE_LAT") !== !!after("OFFICE_LNG")) return "Set both the office latitude and longitude (or clear both).";
   }
-  if (group.id === "storage" && set.USE_S3 === "true" && !after("S3_BUCKET")) return "Enter the bucket name before enabling S3 uploads.";
+  // The shared webhook routes Meta events by these IDs, so a workspace must prove it really owns them
+  // (its token can read them) and nobody else may have claimed them already.
+  if (group.id === "whatsapp") {
+    const token = after("WHATSAPP_TOKEN"), phoneNumberId = after("WA_PHONE_NUMBER_ID"), wabaId = after("WABA_ID");
+    if (changed("WA_VERIFY_TOKEN") && after("WA_VERIFY_TOKEN")) {
+      const c = await routing.conflict(tenantId, { verifyToken: after("WA_VERIFY_TOKEN") });
+      if (c) return c;
+    }
+    if (changed("WHATSAPP_TOKEN", "WA_PHONE_NUMBER_ID", "WABA_ID") && (phoneNumberId || wabaId)) {
+      const c = await routing.conflict(tenantId, { phoneNumberId, wabaId });
+      if (c) return c;
+      if (!token) return "Enter the access token too — it is needed to confirm this WhatsApp account is yours.";
+      const v = await graph.verifyWhatsApp({ token, phoneNumberId, wabaId });
+      if (!v.ok) return `Not saved — Meta did not confirm this account: ${v.message}`;
+    }
+  }
+  if (group.id === "metaLeadAds" && changed("META_PAGE_ID", "META_PAGE_ACCESS_TOKEN") && after("META_PAGE_ID")) {
+    const c = await routing.conflict(tenantId, { pageId: after("META_PAGE_ID") });
+    if (c) return c;
+    if (!after("META_PAGE_ACCESS_TOKEN")) return "Enter the Page access token too — it is needed to confirm this Page is yours.";
+    const v = await graph.verifyPage({ token: after("META_PAGE_ACCESS_TOKEN"), pageId: after("META_PAGE_ID") });
+    if (!v.ok) return `Not saved — Meta did not confirm this Page: ${v.message}`;
+  }
+  if (group.id === "leadApi" && set.LEAD_API_KEY) {
+    const c = await routing.conflict(tenantId, { leadKey: set.LEAD_API_KEY });
+    if (c) return c;
+  }
   return null;
 }
 
 router.put("/:id", async (req, res) => {
-  const group = R.getGroup(req.params.id);
+  const group = C.groupFor(req.params.id); // null for platform-managed connectors when inside a workspace
   if (!group) return res.status(404).json({ success: false, message: "Unknown connector" });
   try {
     const p = C.plan(group, req.body?.values, req.body?.clear);
@@ -49,6 +66,8 @@ router.put("/:id", async (req, res) => {
     if (blocked) return res.status(400).json({ success: false, message: blocked });
 
     const r = await C.save(group, p, req.user.username);
+    // new manual credentials replace a one-click (platform app) connection
+    if (group.id === "whatsapp" && "WHATSAPP_TOKEN" in p.set) await C.saveValues({}, { by: req.user.username, clear: ["WA_CONNECT_MODE"] });
     res.json({
       success: true, group: C.groupView(group), meta: C.meta(), restartRequired: r.restartRequired,
       envFile: { written: !!r.envFile?.written, unchanged: !!r.envFile?.unchanged, disabled: !!r.envFile?.disabled, error: r.envFile?.error || null },
@@ -65,7 +84,7 @@ router.post("/maps/resolve", rateLimit({ windowMs: 60 * 1000, max: 30, key: (req
 });
 
 router.post("/:id/test", rateLimit({ windowMs: 60 * 1000, max: 20, key: (req) => `ctest:${req.user.id}` }), async (req, res) => {
-  const group = R.getGroup(req.params.id);
+  const group = C.groupFor(req.params.id); // null for platform-managed connectors when inside a workspace
   if (!group) return res.status(404).json({ success: false, message: "Unknown connector" });
   if (!group.test) return res.status(400).json({ success: false, message: "This connector has no automatic test." });
   // Values typed in the form but not saved yet win over saved ones; blank = use what is saved.

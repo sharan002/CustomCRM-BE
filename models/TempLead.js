@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // Contacts imported for a bulk WhatsApp campaign who are not leads yet. They are
 // promoted to a Lead automatically when they reply on WhatsApp.
@@ -14,4 +15,4 @@ const tempLeadSchema = new mongoose.Schema({
 }, { timestamps: true });
 tempLeadSchema.index({ sentAt: -1 });
 
-module.exports = { TempLead: mongoose.models.TempLead || mongoose.model("TempLead", tempLeadSchema) };
+module.exports = { TempLead: tenantModel("TempLead", tempLeadSchema) };

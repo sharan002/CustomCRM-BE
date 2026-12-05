@@ -62,8 +62,8 @@ const GROUPS = [
   },
   {
     id: "general",
-    title: "Domain & server",
-    description: "Public address of this CRM, allowed websites and regional defaults.",
+    title: "Region",
+    description: "Your timezone and the dialing code added to phone numbers typed without one.",
     icon: "Cloud",
     fields: [
       { key: "PUBLIC_URL", label: "Public backend URL", type: "url", placeholder: "https://api.yourcrm.com",
@@ -72,8 +72,8 @@ const GROUPS = [
         help: "Comma-separated list of websites allowed to use this API (your CRM front-end address). Use * only for quick demos.", validate: v.origins },
       { key: "DEFAULT_COUNTRY_CODE", label: "Default dialing code", type: "text", placeholder: "91",
         help: "Added to phone numbers typed without a country code (digits only, no +).", validate: v.countryCode },
-      { key: "TIMEZONE", label: "Timezone", type: "text", placeholder: "Asia/Kolkata", restart: true,
-        help: "IANA timezone for “today”, daily reports, schedules and business hours.", validate: v.timezone },
+      { key: "TIMEZONE", label: "Timezone", type: "text", placeholder: "Asia/Kolkata",
+        help: "IANA timezone for “today”, daily reports, schedules, attendance and reminders. Empty = the platform default.", validate: v.timezone },
     ],
   },
   {
@@ -106,10 +106,12 @@ const GROUPS = [
       { key: "WABA_ID", label: "WhatsApp Business Account ID", type: "text", required: true, placeholder: "123456789012345",
         help: "Needed for templates, billing and analytics.", validate: v.digits },
       { key: "WA_VERIFY_TOKEN", label: "Webhook verify token", type: "text", generate: "token",
-        help: "Any string you choose (click Generate) — paste the same value in Meta → WhatsApp → Configuration → Webhook “Verify token”. Not a secret, so it stays visible for copying.", validate: v.minLen(6) },
+        help: "Your workspace's own verification code (created for you). Paste it in Meta → WhatsApp → Configuration → Webhook “Verify token”, together with the Callback URL shown above.", validate: v.minLen(6) },
       { key: "META_APP_SECRET", label: "App secret", type: "secret", secret: true,
-        help: "Meta App → Settings → Basic. Enables signature checks on incoming webhooks (recommended).", validate: v.minLen(10) },
+        help: "Meta App → Settings → Basic → App secret. Needed so the CRM can trust the messages Meta sends to the webhook.", validate: v.minLen(10) },
       { key: "META_APP_ID", label: "Meta App ID", type: "text", advanced: true, placeholder: "1234567890", help: "Needed for uploading template media (images, videos, documents).", validate: v.digits },
+      // how WhatsApp was connected: "embedded" (one-click, via the platform's Meta app) or "" (own Meta app). Set by the server.
+      { key: "WA_CONNECT_MODE", label: "Connection mode", type: "text", hidden: true },
       { key: "WA_EVENTS_SECRET", label: "Events endpoint secret", type: "secret", secret: true, advanced: true, generate: "hex",
         help: "Shared secret for POST /internal/whatsapp/events (template status pushes). The endpoint is disabled until this is set.", validate: v.minLen(8) },
     ],
@@ -125,6 +127,8 @@ const GROUPS = [
     fields: [
       { key: "META_PAGE_ID", label: "Facebook Page ID", type: "text", required: true, placeholder: "100012345678901", validate: v.digits,
         help: "Also used by Click-to-WhatsApp ads. Page → About → Page transparency → Page ID." },
+      // who connected Meta with "Continue with Facebook", and what they picked (JSON, no secrets). Set by the server.
+      { key: "META_CONNECT_INFO", label: "Connected with Facebook", type: "text", hidden: true },
       { key: "META_PAGE_ACCESS_TOKEN", label: "Page access token", type: "secret", secret: true, required: true, placeholder: "EAAG…",
         help: "A PAGE token with leads_retrieval + pages_manage_metadata. Subscribe the Page to the “leadgen” webhook field.", validate: v.minLen(20) },
     ],

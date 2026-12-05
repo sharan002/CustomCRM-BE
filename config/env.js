@@ -9,7 +9,6 @@ const env = {
   port: Number(process.env.PORT) || 4000,
   mongoUri: process.env.MONGO_URI || "",
   jwtSecret: process.env.JWT_SECRET || "",
-  timezone: process.env.TIMEZONE || "Asia/Kolkata",
 
   admin: {
     username: process.env.ADMIN_USERNAME || "admin",
@@ -23,46 +22,41 @@ const env = {
     currency: process.env.CURRENCY || "INR",
     currencySymbol: process.env.CURRENCY_SYMBOL || "₹",
   },
-
-  // Nested objects below are (re)filled by readLive() so they can change while the server runs.
-  openai: {},
-  whatsapp: {},
-  meta: {},
-  s3: {},
 };
 
-// Everything that can be changed at runtime from Settings → Connectors (no restart needed).
-// Mutates the SAME object (and the same nested objects) so modules holding a reference to `env` always see fresh values.
-function readLive() {
-  env.corsOrigins = list(process.env.CORS_ORIGINS || "http://localhost:5173");
-  env.publicUrl = (process.env.PUBLIC_URL || "").replace(/\/$/, "");
-  env.defaultCountryCode = String(process.env.DEFAULT_COUNTRY_CODE || "91").replace(/\D/g, "");
-  env.leadApiKey = process.env.LEAD_API_KEY || "";
+// Connector-derived values are getters: they resolve per workspace (see config/tenantEnv.js), so a workspace only ever
+// sees its own WhatsApp / Meta / S3 / AI credentials. For the legacy workspace they are exactly process.env, as before.
+const tenv = () => require("./tenantEnv");
+const plat = () => require("../services/tenancy").platform();
+const inWorkspace = () => !!require("../services/tenancy").currentTenant();
+const getters = {
+  // workspace timezone (Settings → Connectors → Region) → platform default (admin panel) → TIMEZONE → Asia/Kolkata
+  timezone: () => (inWorkspace() ? tenv().TIMEZONE : plat().timezone) || "Asia/Kolkata",
+  // allowed front-end origins: CORS_ORIGINS + the CRM web address and extra origins from the admin panel
+  corsOrigins: () => plat().corsOrigins,
+  publicUrl: () => String((inWorkspace() ? tenv().PUBLIC_URL : plat().publicUrl) || "").replace(/\/$/, ""),
+  defaultCountryCode: () => String(tenv().DEFAULT_COUNTRY_CODE || "91").replace(/\D/g, ""),
+  leadApiKey: () => tenv().LEAD_API_KEY || "",
+  openai: () => ({ apiKey: tenv().OPENAI_API_KEY || "", model: tenv().OPENAI_CHAT_MODEL || "gpt-4o-mini", baseUrl: tenv().OPENAI_BASE_URL || "" }),
+  whatsapp: () => {
+    const e = tenv();
+    return {
+      token: (e.WHATSAPP_TOKEN || "").trim(),
+      wabaId: (e.WABA_ID || "").trim(),
+      phoneNumberId: (e.WA_PHONE_NUMBER_ID || "").trim(),
+      verifyToken: e.WA_VERIFY_TOKEN || "",
+      appSecret: e.META_APP_SECRET || "",
+      graphVersion: require("../services/tenancy").platform().meta.graphVersion || process.env.META_GRAPH_VERSION || "v24.0",
+    };
+  },
+  meta: () => ({ pageId: (tenv().META_PAGE_ID || "").trim(), pageAccessToken: (tenv().META_PAGE_ACCESS_TOKEN || "").trim() }),
+  s3: () => ({ enabled: bool(tenv().USE_S3), bucket: tenv().S3_BUCKET || "", region: tenv().S3_REGION || "" }),
+  hasOpenAI: () => !!tenv().OPENAI_API_KEY,
+  hasWhatsApp: () => !!((tenv().WHATSAPP_TOKEN || "").trim() && (tenv().WA_PHONE_NUMBER_ID || "").trim()),
+};
+for (const [k, fn] of Object.entries(getters)) Object.defineProperty(env, k, { get: fn, enumerable: true });
 
-  Object.assign(env.openai, {
-    apiKey: process.env.OPENAI_API_KEY || "",
-    model: process.env.OPENAI_CHAT_MODEL || "gpt-4o-mini",
-  });
-  Object.assign(env.whatsapp, {
-    token: (process.env.WHATSAPP_TOKEN || "").trim(),
-    wabaId: (process.env.WABA_ID || "").trim(),
-    phoneNumberId: (process.env.WA_PHONE_NUMBER_ID || "").trim(),
-    verifyToken: process.env.WA_VERIFY_TOKEN || "",
-    appSecret: process.env.META_APP_SECRET || "",
-    graphVersion: process.env.META_GRAPH_VERSION || "v24.0",
-  });
-  Object.assign(env.meta, {
-    pageId: (process.env.META_PAGE_ID || "").trim(),
-    pageAccessToken: (process.env.META_PAGE_ACCESS_TOKEN || "").trim(),
-  });
-  Object.assign(env.s3, { enabled: bool(process.env.USE_S3), bucket: process.env.S3_BUCKET || "", region: process.env.S3_REGION || "" });
-
-  env.hasOpenAI = !!env.openai.apiKey;
-  env.hasWhatsApp = !!(env.whatsapp.token && env.whatsapp.phoneNumberId);
-}
-
-readLive();
 env.isProd = process.env.NODE_ENV === "production";
-env.reload = readLive;
+env.reload = () => {}; // values are read live (kept for compatibility)
 
 module.exports = env;

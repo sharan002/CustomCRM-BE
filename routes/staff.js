@@ -4,6 +4,7 @@ const { User, Lead } = require("../models");
 const { auth, requireAdmin } = require("../middleware/auth");
 const { normalizePhone } = require("../services/phone");
 const { dateString } = require("../services/time");
+const plans = require("../services/plans");
 
 const HHMM = /^\d{1,2}:\d{2}$/;
 
@@ -29,6 +30,7 @@ router.post("/staff", auth, requireAdmin, async (req, res) => {
     } else {
       if (!b.useremail) return res.status(400).json({ success: false, message: "Email is required" });
       if (!b.password || String(b.password).length < 8) return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
+      await plans.assertCanAddUser(); // SaaS plan seat limit (CRM logins only; attendance-only employees are free)
     }
     const user = await User.create({
       username: String(b.username).trim(),
@@ -44,6 +46,7 @@ router.post("/staff", auth, requireAdmin, async (req, res) => {
     res.status(201).json({ success: true, user });
   } catch (e) {
     if (e.code === 11000) return res.status(409).json({ success: false, message: `A user with that ${Object.keys(e.keyPattern || {})[0] || "value"} already exists` });
+    if (e.code === "PLAN_LIMIT") return res.status(402).json({ success: false, message: e.message, upgradeRequired: true });
     res.status(500).json({ success: false, message: "Failed to create user" });
   }
 });
@@ -71,12 +74,16 @@ router.put("/staff/:id", auth, requireAdmin, async (req, res) => {
       u.attendanceEnabled = !!b.attendanceEnabled;
       if (b.attendanceEnabled && !before.attendanceStart) u.attendanceStart = dateString();
     }
+    // re-activating a login, or turning an attendance-only employee into a login, takes a plan seat
+    const seat = (r, a) => plans.SEAT_ROLES.includes(r) && a !== false;
+    if (!seat(before.role, before.active) && seat(u.role ?? before.role, u.active ?? before.active)) await plans.assertCanAddUser();
     const user = await User.findByIdAndUpdate(req.params.id, { $set: u }, { new: true, runValidators: true });
     // Leads are linked by username — carry them over on rename.
     if (u.username && u.username !== before.username) await Lead.updateMany({ assignedTo: before.username }, { $set: { assignedTo: u.username } });
     res.json({ success: true, user });
   } catch (e) {
     if (e.code === 11000) return res.status(409).json({ success: false, message: `A user with that ${Object.keys(e.keyPattern || {})[0] || "value"} already exists` });
+    if (e.code === "PLAN_LIMIT") return res.status(402).json({ success: false, message: e.message, upgradeRequired: true });
     res.status(500).json({ success: false, message: "Failed to update user" });
   }
 });

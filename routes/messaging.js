@@ -23,6 +23,7 @@ const components = (params) => (params.length ? [{ type: "body", parameters: par
 function startJob(total, worker) {
   const id = crypto.randomBytes(8).toString("hex");
   const job = { id, total, done: 0, success: 0, failed: 0, skipped: 0, errors: [], finished: false, startedAt: new Date() };
+  Object.defineProperty(job, "tenantId", { value: require("../services/tenancy").currentTenant()?.id, enumerable: false }); // SaaS: job belongs to one workspace
   jobs.set(id, job);
   (async () => { try { await worker(job); } catch (e) { job.errors.push(e.message); } finally { job.finished = true; setTimeout(() => jobs.delete(id), 3600 * 1000); } })();
   return job;
@@ -30,7 +31,7 @@ function startJob(total, worker) {
 
 router.get("/whatsapp/bulk/jobs/:id", auth, (req, res) => {
   const j = jobs.get(req.params.id);
-  if (!j) return res.status(404).json({ success: false, message: "Job not found (it may have expired)" });
+  if (!j || j.tenantId !== require("../services/tenancy").currentTenant()?.id) return res.status(404).json({ success: false, message: "Job not found (it may have expired)" });
   res.json({ success: true, job: { ...j, errors: j.errors.slice(0, 20) } });
 });
 

@@ -59,6 +59,12 @@ async function createLead(input = {}, { by = "system", autoAssign = true, notify
   const s = await getSettings();
   const phone = normalizePhone(input.phone);
   if (!isValidPhone(phone)) throw new LeadError("A valid phone number is required");
+  // SaaS plan lead limit — applies to leads added by people (manual, import). Leads arriving on their own
+  // (WhatsApp, Meta forms, website API: by "system") are still captured so no customer enquiry is lost.
+  if (by !== "system") {
+    try { await require("./plans").assertCanAddLead(); }
+    catch (e) { throw new LeadError(e.message, 402, { code: "PLAN_LIMIT", upgradeRequired: true }); }
+  }
   const existing = await Lead.findOne({ phone });
   if (existing) throw new LeadError("A lead with this phone number already exists", 409, { code: "DUPLICATE", existing });
 

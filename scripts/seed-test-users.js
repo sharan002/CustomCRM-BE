@@ -14,6 +14,9 @@ const TEST_USERS = [
 (async () => {
   if (/^mongodb\+srv:/i.test(env.mongoUri)) require("dns").setServers((process.env.DNS_SERVERS || "8.8.8.8,1.1.1.1").split(","));
   await mongoose.connect(env.mongoUri);
+  const tenancy = require("../services/tenancy");
+  await tenancy.init();
+  await tenancy.runLegacy(async () => { // test users go into the main (legacy) workspace
   for (const u of TEST_USERS) {
     const { password, ...rest } = u;
     await User.findOneAndUpdate(
@@ -23,5 +26,6 @@ const TEST_USERS = [
     );
     console.log(`✔ ${u.role.padEnd(5)} ${u.username} / ${password}`);
   }
+  });
   await mongoose.disconnect();
 })().catch((e) => { console.error(e); process.exit(1); });

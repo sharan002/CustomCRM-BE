@@ -53,11 +53,13 @@
 // admin from the employee's page (GET /attendance/employee/:id/report.pdf).
 // ---------------------------------------------------------------------------
 
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const crypto = require("crypto");
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 const PDFDocument = require("pdfkit");
 
-const { timezone: TZ } = require("../config/env");
+const envCfg = require("../config/env"); // envCfg.timezone = the current workspace's timezone
 const { tzOffsetMs } = require("../services/time");
 const waClient = require("../integrations/whatsapp");
 const TOKEN_TTL_MS = 10 * 60 * 1000;
@@ -106,7 +108,7 @@ const holidaySchema = new mongoose.Schema({
   date: { type: String, required: true, unique: true }, // YYYY-MM-DD
   name: { type: String, default: "Holiday" },
 });
-const EmployeeHoliday = mongoose.model("EmployeeHoliday", holidaySchema, "employeeholidays");
+const EmployeeHoliday = tenantModel("EmployeeHoliday", holidaySchema, "employeeholidays");
 
 // Short-lived public link WhatsApp downloads the monthly PDF from. Kept apart from
 // AttendanceToken so a report link can never be used as a login link.
@@ -116,7 +118,7 @@ const reportFileSchema = new mongoose.Schema({
   month: { type: String, required: true }, // YYYY-MM
   expiresAt: { type: Date, required: true, index: { expires: 0 } },
 });
-const ReportFile = mongoose.model("EmployeeAttendanceReportFile", reportFileSchema, "employeeattendancereportfiles");
+const ReportFile = tenantModel("EmployeeAttendanceReportFile", reportFileSchema, "employeeattendancereportfiles");
 
 // One row per employee+month once the report went out, so it is never sent twice.
 const reportLogSchema = new mongoose.Schema({
@@ -125,17 +127,17 @@ const reportLogSchema = new mongoose.Schema({
   sentAt: { type: Date, default: Date.now },
 });
 reportLogSchema.index({ employeeId: 1, month: 1 }, { unique: true });
-const ReportLog = mongoose.model("EmployeeAttendanceReportLog", reportLogSchema, "employeeattendancereportlogs");
+const ReportLog = tenantModel("EmployeeAttendanceReportLog", reportLogSchema, "employeeattendancereportlogs");
 
 // Named EmployeeAttendance: Schema.js already registers a different "Attendance" model.
-const EmployeeAttendance = mongoose.model("EmployeeAttendance", attendanceSchema, "employeeattendances");
-const AttendanceToken = mongoose.model("EmployeeAttendanceToken", attendanceTokenSchema, "employeeattendancetokens");
+const EmployeeAttendance = tenantModel("EmployeeAttendance", attendanceSchema, "employeeattendances");
+const AttendanceToken = tenantModel("EmployeeAttendanceToken", attendanceTokenSchema, "employeeattendancetokens");
 
 // --- Time helpers (everything is reasoned about in IST) -------------------
-const istDate = (d = new Date()) => d.toLocaleDateString("en-CA", { timeZone: TZ });
+const istDate = (d = new Date()) => d.toLocaleDateString("en-CA", { timeZone: envCfg.timezone });
 
 function istMinutesOfDay(d) {
-  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false })
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: envCfg.timezone, hour: "2-digit", minute: "2-digit", hour12: false })
     .formatToParts(d)
     .reduce((acc, p) => ((acc[p.type] = p.value), acc), {});
   return (parseInt(parts.hour, 10) % 24) * 60 + parseInt(parts.minute, 10);
@@ -147,7 +149,7 @@ const fmtShiftLabel = (hhmm) => {
 };
 
 const fmtTime = (d) =>
-  d ? d.toLocaleTimeString("en-IN", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: true }) : "—";
+  d ? d.toLocaleTimeString("en-IN", { timeZone: envCfg.timezone, hour: "2-digit", minute: "2-digit", hour12: true }) : "—";
 
 function fmtDuration(mins) {
   if (mins == null) return "—";
@@ -169,11 +171,11 @@ function shiftToMinutes(hhmm) {
 // Wall-clock time in the workspace timezone -> real instant.
 const istToDate = (dateStr, hhmm) => {
   const guess = new Date(`${dateStr}T${hhmm.padStart(5, "0")}:00Z`);
-  return new Date(guess.getTime() - tzOffsetMs(guess, TZ));
+  return new Date(guess.getTime() - tzOffsetMs(guess, envCfg.timezone));
 };
 
 function weeklyOff() {
-  const raw = process.env.ATTENDANCE_WEEKLY_OFF;
+  const raw = tenv.ATTENDANCE_WEEKLY_OFF;
   const list = (raw === undefined ? "0" : raw)
     .split(",")
     .map((s) => parseInt(s.trim(), 10))
@@ -222,8 +224,8 @@ const numEnv = (name, fallback) => {
 // added to the radius, capped at OFFICE_GEO_ACCURACY_CAP, so a genuine employee
 // whose phone is only sure of its position to ±X m is not unfairly rejected.
 function checkOfficeLocation(lat, lng, accuracy) {
-  const oLat = Number(process.env.OFFICE_LAT);
-  const oLng = Number(process.env.OFFICE_LNG);
+  const oLat = Number(tenv.OFFICE_LAT);
+  const oLng = Number(tenv.OFFICE_LNG);
   if (!Number.isFinite(oLat) || !Number.isFinite(oLng)) return { ok: null };
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { ok: false, distance: null, allowance: 0 };
 
@@ -518,7 +520,7 @@ function buildAttendancePdf(employee, summary) {
 
       doc.fillColor("#94a3b8").font("Helvetica").fontSize(8);
       put(
-        `Generated on ${new Date().toLocaleString("en-IN", { timeZone: TZ, dateStyle: "medium", timeStyle: "short" })} (${TZ})`,
+        `Generated on ${new Date().toLocaleString("en-IN", { timeZone: envCfg.timezone, dateStyle: "medium", timeStyle: "short" })} (${envCfg.timezone})`,
         L, y + 14, { width: W }
       );
     } catch (err) {
@@ -651,9 +653,13 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
   }
 
   const logCron = (label) => (e) => console.error(`❌ attendance ${label} failed:`, e.message);
-  cron.schedule("* * * * *", () => sendShiftEndReminders().catch(logCron("reminder")), { timezone: TZ });
-  cron.schedule("1 0 * * *", () => markForgottenLogouts().then(notifyAbsent).catch(logCron("absent job")), { timezone: TZ });
-  markForgottenLogouts().then(notifyAbsent).catch(logCron("catch-up"));
+  // SaaS: each job runs once per workspace that has attendance in its plan, inside that workspace's context.
+  const tenancy = require("../services/tenancy");
+  const perWorkspace = (fn, label) => () => tenancy.forEachTenant(fn, { feature: "attendance", label: `attendance ${label}` }).catch(logCron(label));
+  cron.schedule("* * * * *", perWorkspace(sendShiftEndReminders, "reminder"), { timezone: envCfg.timezone });
+  // hourly: each workspace's own midnight passes at a different time (both steps are safe to repeat)
+  cron.schedule("1 * * * *", perWorkspace(() => markForgottenLogouts().then(notifyAbsent), "absent job"), { timezone: envCfg.timezone });
+  perWorkspace(() => markForgottenLogouts().then(notifyAbsent), "catch-up")(); // waits until the database is ready
 
   async function loadHolidays(month) {
     const list = await EmployeeHoliday.find({ date: { $gte: `${month}-01`, $lte: `${month}-31` } }).lean();
@@ -677,9 +683,9 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
   // WhatsApp. Employees already sent this month are skipped unless `force`, so
   // this is safe to run repeatedly (a failed send is simply retried next run).
   async function sendMonthlyReports(month, { employeeId, force = false } = {}) {
-    const base = (process.env.ATTENDANCE_PUBLIC_URL || process.env.PUBLIC_URL || "").replace(/\/+$/, "");
+    const base = (tenv.ATTENDANCE_PUBLIC_URL || tenv.PUBLIC_URL || "").replace(/\/+$/, "");
     if (!base || !waClient.isConfigured()) throw new Error("ATTENDANCE_PUBLIC_URL (or PUBLIC_URL) and WhatsApp credentials must be set to send reports");
-    const template = process.env.ATTENDANCE_REPORT_TEMPLATE;
+    const template = tenv.ATTENDANCE_REPORT_TEMPLATE;
 
     await markForgottenLogouts();
     const employees = await User.find(employeeId ? { _id: employeeId, ...TRACKED } : TRACKED).sort({ username: 1 }).lean();
@@ -703,7 +709,7 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
         } catch (sendErr) {
           // 24h window closed -> fall back to the approved template (needs a DOCUMENT header)
           if (sendErr.code === 131047 && template) {
-            await waClient.sendTemplate(to, template, process.env.ATTENDANCE_REPORT_TEMPLATE_LANG || "en", [
+            await waClient.sendTemplate(to, template, tenv.ATTENDANCE_REPORT_TEMPLATE_LANG || "en", [
               { type: "header", parameters: [{ type: "document", document: { link, filename } }] },
               { type: "body", parameters: [{ type: "text", text: e.username }, { type: "text", text: monthLabel(month) }] },
             ]);
@@ -724,11 +730,10 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
   // the same job: it only retries employees whose send failed (ReportLog guards
   // against duplicates), and the startup catch-up covers a server that was down.
   const runMonthlyReports = () => sendMonthlyReports(prevMonth(istDate()));
-  cron.schedule("0 10 7-9 * *", () => runMonthlyReports().catch(logCron("monthly report")), { timezone: TZ });
-  {
-    const day = Number(istDate().slice(8));
-    if (day >= 7 && day <= 9 && istMinutesOfDay(new Date()) >= 10 * 60) runMonthlyReports().catch(logCron("monthly report catch-up"));
-  }
+  // hourly check, run on the 7th–9th from 10:00 in each workspace's own timezone (ReportLog prevents duplicates)
+  const monthlyDue = () => { const day = Number(istDate().slice(8)); return day >= 7 && day <= 9 && istMinutesOfDay(new Date()) >= 10 * 60; };
+  cron.schedule("5 * * * *", perWorkspace(() => (monthlyDue() ? runMonthlyReports() : null), "monthly report"), { timezone: envCfg.timezone });
+  perWorkspace(() => (monthlyDue() ? runMonthlyReports() : null), "monthly report catch-up")();
 
   async function findEmployeeByNumber(from) {
     const target = cleanIndianMobileNumber(from);
@@ -740,7 +745,7 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
   // The WhatsApp webhook (services/inbound.js) forwards a "login"/"logout" message here.
   app.post("/attendance/whatsapp-command", async (req, res) => {
     try {
-      const secret = process.env.ATTENDANCE_SECRET;
+      const secret = tenv.ATTENDANCE_SECRET;
       if (secret && req.headers["x-attendance-secret"] !== secret) {
         return res.status(401).json({ handled: false });
       }
@@ -762,7 +767,7 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
           await reply(`Hi ${employee.username}, you are already logged in today at ${fmtTime(existing.loginTime)}.`);
           return res.json({ handled: true });
         }
-        const base = (process.env.ATTENDANCE_PUBLIC_URL || process.env.PUBLIC_URL || "").replace(/\/+$/, "");
+        const base = (tenv.ATTENDANCE_PUBLIC_URL || tenv.PUBLIC_URL || "").replace(/\/+$/, "");
         if (!base) {
           console.error("❌ ATTENDANCE_PUBLIC_URL not set — cannot build login link");
           await reply("Login is not available right now. Please contact the admin.");
@@ -792,7 +797,7 @@ function registerAttendanceRoutes(app, auth, { sendWhatsAppText, cleanIndianMobi
       }
       // Like login, logout is only recorded once the employee opens a one-time
       // link and their phone's GPS shows they are at the office.
-      const base = (process.env.ATTENDANCE_PUBLIC_URL || process.env.PUBLIC_URL || "").replace(/\/+$/, "");
+      const base = (tenv.ATTENDANCE_PUBLIC_URL || tenv.PUBLIC_URL || "").replace(/\/+$/, "");
       if (!base) {
         console.error("❌ ATTENDANCE_PUBLIC_URL not set — cannot build logout link");
         await reply("Logout is not available right now. Please contact the admin.");

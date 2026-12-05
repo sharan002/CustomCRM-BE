@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // Immutable audit/activity trail. Powers the Daily Report, Statistics, the AI
 // review briefing and the lead timeline.
@@ -21,4 +22,4 @@ const activitySchema = new mongoose.Schema({
 activitySchema.index({ user: 1, at: -1 });
 activitySchema.index({ type: 1, at: -1 });
 
-module.exports = { Activity: mongoose.models.Activity || mongoose.model("Activity", activitySchema) };
+module.exports = { Activity: tenantModel("Activity", activitySchema) };

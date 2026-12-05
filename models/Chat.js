@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // Team group chat + lead groups (broadcast lists)
 const groupMessageSchema = new mongoose.Schema({
@@ -15,6 +16,6 @@ const leadGroupSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 module.exports = {
-  GroupMessage: mongoose.models.GroupMessage || mongoose.model("GroupMessage", groupMessageSchema),
-  LeadGroup: mongoose.models.LeadGroup || mongoose.model("LeadGroup", leadGroupSchema),
+  GroupMessage: tenantModel("GroupMessage", groupMessageSchema),
+  LeadGroup: tenantModel("LeadGroup", leadGroupSchema),
 };

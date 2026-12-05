@@ -16,7 +16,9 @@
 //   CTWA_WHATSAPP_NUMBER   (optional, e.g. +91XXXXXXXXXX linked to the Page)
 //   META_INSTAGRAM_ACTOR_ID (optional)
 
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 const multer = require("multer");
 
 const GRAPH_VERSION = process.env.META_ADS_API_VERSION || "v24.0";
@@ -54,20 +56,20 @@ const ctwaAdSchema = new mongoose.Schema({
   config: { type: mongoose.Schema.Types.Mixed, default: null }, // request snapshot, for duplicating/editing
   createdBy: { type: String },
 }, { timestamps: true, collection: "ctwaads" });
-const CtwaAd = mongoose.models.CtwaAd || mongoose.model("CtwaAd", ctwaAdSchema);
+const CtwaAd = tenantModel("CtwaAd", ctwaAdSchema);
 
 // ─── Meta Graph helpers ─────────────────────────────────────────────────────
 const cfg = () => {
-  const token = (process.env.META_ADS_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
-  const rawAcct = (process.env.META_AD_ACCOUNT_ID || "").trim();
+  const token = (tenv.META_ADS_ACCESS_TOKEN || tenv.WHATSAPP_TOKEN || "").trim();
+  const rawAcct = (tenv.META_AD_ACCOUNT_ID || "").trim();
   const accountId = rawAcct.replace(/^act_/, "");
   return {
     token,
     accountId,
     act: accountId ? `act_${accountId}` : "",
-    pageId: (process.env.META_PAGE_ID || "").trim(),
-    waNumber: (process.env.CTWA_WHATSAPP_NUMBER || "").trim(),
-    igId: (process.env.META_INSTAGRAM_ACTOR_ID || "").trim(),
+    pageId: (tenv.META_PAGE_ID || "").trim(),
+    waNumber: (tenv.CTWA_WHATSAPP_NUMBER || "").trim(),
+    igId: (tenv.META_INSTAGRAM_ACTOR_ID || "").trim(),
   };
 };
 
@@ -83,7 +85,7 @@ const metaError = (body, status) => {
 
 async function graph(method, path, { params = {}, body, form, token: tokenOverride } = {}) {
   const token = tokenOverride || cfg().token;
-  if (!token) throw httpError(500, "META_ADS_ACCESS_TOKEN is not configured in .env");
+  if (!token) throw httpError(500, "Meta Ads is not connected — an admin can connect it in Connectors → Meta Ads Manager");
   const url = new URL(path.startsWith("http") ? path : `${GRAPH}/${path}`);
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
@@ -100,7 +102,7 @@ async function graph(method, path, { params = {}, body, form, token: tokenOverri
 
 async function accountInfo() {
   const { act } = cfg();
-  if (!act) throw httpError(500, "META_AD_ACCOUNT_ID is not configured in .env");
+  if (!act) throw httpError(500, "No ad account is selected — an admin can connect Meta Ads in Connectors → Meta Ads Manager");
   return graph("GET", act, { params: { fields: "name,currency,account_status,timezone_name,amount_spent,balance" } });
 }
 
@@ -255,7 +257,7 @@ function insightRange(q) {
 
 // Sales reps = CRM users with role "user" (same pool the round-robin auto-assign uses).
 async function repList() {
-  const User = mongoose.model("User");
+  const { User } = require("../models");
   return (await User.find({ role: "user", active: { $ne: false } }).select("username").sort({ username: 1 }).lean()).map(u => u.username);
 }
 
@@ -303,7 +305,7 @@ async function syncCampaignAds(docs) {
 // ─── Routes ─────────────────────────────────────────────────────────────────
 function registerCtwaRoutes(app, auth, requireAdmin, { Lead, getWonStageKeys }) {
   const guard = [auth, requireAdmin];
-  const mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
+  const mediaUpload = require("../services/tenancy").wrapUpload(multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } }));
 
   const wrap = fn => async (req, res) => {
     try { await fn(req, res); }
@@ -350,8 +352,8 @@ function registerCtwaRoutes(app, auth, requireAdmin, { Lead, getWonStageKeys }) 
 
   // WhatsApp Cloud API numbers on the WABA (click-to-fill suggestions). Needs WABA_ID + WHATSAPP_TOKEN.
   app.get("/ctwa/whatsapp-numbers", ...guard, wrap(async (req, res) => {
-    const wabaId = (process.env.WABA_ID || "").trim();
-    const token = (process.env.WHATSAPP_TOKEN || "").trim();
+    const wabaId = (tenv.WABA_ID || "").trim();
+    const token = (tenv.WHATSAPP_TOKEN || "").trim();
     if (!wabaId || !token) return res.json({ success: true, numbers: [] });
     const d = await graph("GET", `${wabaId}/phone_numbers`, { token, params: { fields: "display_phone_number,verified_name", limit: 50 } });
     const norm = n => String(n || "").replace(/\D/g, "");
@@ -407,7 +409,7 @@ function registerCtwaRoutes(app, auth, requireAdmin, { Lead, getWonStageKeys }) 
   // Existing ads in the Meta ad account (WhatsApp-destination ones) that are not yet linked to the CRM
   app.get("/ctwa/meta-ads", ...guard, wrap(async (req, res) => {
     const { act } = cfg();
-    if (!act) throw httpError(500, "META_AD_ACCOUNT_ID is not configured in .env");
+    if (!act) throw httpError(500, "No ad account is selected — an admin can connect Meta Ads in Connectors → Meta Ads Manager");
     const tracked = new Set((await CtwaAd.find({ archived: { $ne: true } }).select("metaAdId").lean()).map(d => d.metaAdId));
     const ads = [];
     let d = await graph("GET", `${act}/ads`, { params: {
@@ -490,7 +492,7 @@ function registerCtwaRoutes(app, auth, requireAdmin, { Lead, getWonStageKeys }) 
   app.post("/ctwa/campaigns", ...guard, wrap(async (req, res) => {
     const b = req.body || {};
     const c = cfg();
-    if (!c.act || !c.pageId) throw httpError(500, "META_AD_ACCOUNT_ID / META_PAGE_ID are not configured in .env");
+    if (!c.act || !c.pageId) throw httpError(500, "Choose an ad account and a Facebook Page in Connectors → Meta Ads Manager first");
 
     const product = nonEmpty(b.product, "Product / service");
     const name = nonEmpty(b.name, "Campaign name");
@@ -499,7 +501,7 @@ function registerCtwaRoutes(app, auth, requireAdmin, { Lead, getWonStageKeys }) 
     const status = b.status === "ACTIVE" ? "ACTIVE" : "PAUSED";
     const pageId = (b.pageId || c.pageId).trim();
     const waNumber = (b.whatsappNumber || c.waNumber || "").trim();
-    if (!waNumber) throw httpError(500, "CTWA_WHATSAPP_NUMBER is not configured in .env (the WhatsApp Cloud API number the ad should open)");
+    if (!waNumber) throw httpError(500, "Set the WhatsApp number for ads in Connectors → Meta Ads Manager (the number the ad should open)");
     const igId = (b.instagramActorId || c.igId || "").trim();
     const cr = b.creative || {};
     const { assignedTo } = await resolveAssignment(b);

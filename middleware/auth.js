@@ -1,9 +1,12 @@
 const jwt = require("jsonwebtoken");
 const env = require("../config/env");
 const { User } = require("../models");
+const tenancy = require("../services/tenancy");
 
-function signToken(user) {
-  return jwt.sign({ id: String(user._id), username: user.username, role: user.role }, env.jwtSecret, { expiresIn: "12h" });
+// The token carries the workspace id (tid) so every later request is routed to the right workspace database.
+function signToken(user, extra = {}, { expiresIn = "12h" } = {}) {
+  const t = tenancy.currentTenant();
+  return jwt.sign({ id: String(user._id), username: user.username, role: user.role, ...(t ? { tid: t.id } : {}), ...extra }, env.jwtSecret, { expiresIn });
 }
 
 // Verifies the Bearer token and loads the user so deactivated accounts lose access at once.
@@ -13,9 +16,15 @@ async function auth(req, res, next) {
     const token = h.startsWith("Bearer ") ? h.slice(7) : req.query?.token;
     if (!token) return res.status(401).json({ success: false, message: "Authentication required" });
     const payload = jwt.verify(token, env.jwtSecret);
+    // A workspace token only works in its own workspace (tokens from before SaaS mode belong to the legacy one).
+    const t = tenancy.currentTenant();
+    const legacy = tenancy.legacyTenant();
+    if (payload.scope === "platform" || !t || (payload.tid || legacy?.id) !== t.id) {
+      return res.status(401).json({ success: false, message: "Session expired or invalid" });
+    }
     const user = await User.findById(payload.id).lean();
     if (!user || user.active === false || user.role === "employee") return res.status(401).json({ success: false, message: "Account not available" });
-    req.user = { id: String(user._id), username: user.username, role: user.role, phone: user.userNumber, email: user.useremail };
+    req.user = { id: String(user._id), username: user.username, role: user.role, phone: user.userNumber, email: user.useremail, ...(payload.imp ? { impersonatedBy: payload.imp } : {}) };
     next();
   } catch (e) {
     return res.status(401).json({ success: false, message: "Session expired or invalid" });

@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 const remarkSchema = new mongoose.Schema({
   remark: { type: String, required: true },
@@ -102,4 +103,4 @@ leadSchema.index({ tags: 1 });
 leadSchema.index({ "ctwa.adId": 1 }, { sparse: true });
 leadSchema.index({ name: "text", phone: "text", email: "text", company: "text" });
 
-module.exports = { Lead: mongoose.models.Lead || mongoose.model("Lead", leadSchema) };
+module.exports = { Lead: tenantModel("Lead", leadSchema) };

@@ -64,7 +64,7 @@ router.post("/settings/prompts/:key/reset", auth, requireAdmin, async (req, res)
 
 // Which optional integrations are configured (drives the Connected Apps UI hints). No secrets.
 router.get("/settings/integrations", auth, requireAdmin, (req, res) => {
-  const e = process.env;
+  const e = require("../config/tenantEnv"); // this workspace's connector values (SaaS)
   res.json({ success: true, integrations: {
     ai: !!e.OPENAI_API_KEY,
     whatsapp: !!(e.WHATSAPP_TOKEN && e.WA_PHONE_NUMBER_ID),
@@ -74,7 +74,7 @@ router.get("/settings/integrations", auth, requireAdmin, (req, res) => {
     metaCapi: !!(e.META_CAPI_DATASET_ID && e.META_CAPI_ACCESS_TOKEN),
     s3: /^(1|true)$/i.test(e.USE_S3 || "") && !!e.S3_BUCKET,
     publicLeadApi: !!e.LEAD_API_KEY,
-  }, webhookUrl: `${(e.PUBLIC_URL || "").replace(/\/$/, "")}/webhooks/meta` });
+  }, webhookUrl: `${require("../services/tenancy").platform().publicUrl}/webhooks/meta` }); // the shared webhook address
 });
 
 module.exports = router;

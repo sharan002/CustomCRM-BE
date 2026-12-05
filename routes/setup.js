@@ -1,8 +1,9 @@
-// First-run setup wizard API (unauthenticated by necessity — locked for good once an admin exists).
+// First-run setup wizard API for the SaaS platform (unauthenticated by necessity — locked once the platform has an owner).
 //   GET  /setup/status            what the wizard should show: needs-db | needs-admin | ready
 //   POST /setup/database/test     test a MongoDB connection string (nothing is saved)
 //   POST /setup/database          test → connect → save to .env (+ generate JWT_SECRET / CONNECTORS_ENC_KEY if needed)
-//   POST /setup/admin             create the first admin account and log in
+//   POST /setup/admin             create the platform OWNER (admin panel #/admin) and sign in to the admin panel.
+//                                 Customers then create their own CRM workspaces at #/signup.
 const crypto = require("crypto");
 const mongoose = require("mongoose");
 const router = require("express").Router();
@@ -10,14 +11,18 @@ const env = require("../config/env");
 const setup = require("../services/setup");
 const boot = require("../services/boot");
 const C = require("../services/connectors");
-const R = require("../config/connectorRegistry");
 const T = require("../services/connectorTests");
-const { rateLimit, signToken } = require("../middleware/auth");
+const jwt = require("jsonwebtoken");
+const { rateLimit } = require("../middleware/auth");
 
 const models = () => require("../models");
+const tenancy = require("../services/tenancy");
 const rnd = (bytes) => crypto.randomBytes(bytes).toString("hex");
 const weakSecret = (s) => !s || s.length < 16 || /change-me/i.test(s);
-const hasAdmin = () => models().User.exists({ role: "admin" }).then(Boolean);
+const P = () => require("../models/platform");
+// Setup is finished once the platform has an owner — or when this database already holds a CRM from before
+// SaaS mode (its owner can then be claimed in the admin panel without blocking the existing users).
+const hasAdmin = async () => !!tenancy.legacyTenant() || !!(await P().PlatformAdmin().exists({}));
 const limit = (name, max) => rateLimit({ windowMs: 15 * 60 * 1000, max, key: (req) => `setup:${name}:${req.ip}` });
 
 let busy = false; // one state-changing setup call at a time (this process)
@@ -84,11 +89,11 @@ router.post("/setup/database", limit("db", 20), async (req, res) => {
     const t = await T.runTest("database", () => p.uri);
     if (!t.ok) return await fail(400, `The connection test failed: ${t.message}`);
 
-    try { await boot.connect(p.uri); connected = true; }
+    try { await boot.connect(p.uri); connected = true; await tenancy.init(); }
     catch (e) { return await fail(400, `Could not connect: ${String(e.message).slice(0, 200)}`); }
 
-    const { User, Settings } = models();
-    const [adminExists, hasConnectors] = await Promise.all([User.exists({ role: "admin" }), Settings.exists({ key: "connectors" })]);
+    const adminExists = await hasAdmin();
+    const hasConnectors = !!(await P().Tenant().exists({}));
 
     // A brand-new installation gets strong secrets generated for it. An existing workspace never has them touched
     // (it would invalidate sessions and make saved connector secrets unreadable).
@@ -142,17 +147,17 @@ function checkAdmin(b = {}) {
 }
 
 // The browser that is running the wizard is, by definition, the CRM front-end → allow it, and fill in the public URL.
-async function rememberDeployment(req, username) {
+async function rememberDeployment(req, by) {
   try {
-    const g = R.getGroup("general");
-    const values = {};
+    const ps = await tenancy.platformSettings({ fresh: true });
+    const $set = {};
     const origin = req.get("origin");
-    if (origin && !env.corsOrigins.includes("*") && !env.corsOrigins.includes(origin)) values.CORS_ORIGINS = [...env.corsOrigins, origin].join(",");
-    if (!env.publicUrl && req.get("host")) values.PUBLIC_URL = `${req.protocol}://${req.get("host")}`;
-    if (!Object.keys(values).length) return;
-    const p = C.plan(g, values);
-    if (Object.keys(p.errors).length || !Object.keys(p.set).length) return;
-    await C.save(g, p, username);
+    if (origin && !ps.appUrl && !tenancy.platform().appUrl) $set["value.appUrl"] = origin.replace(/\/+$/, ""); // APP_URL wins
+    if (!tenancy.platform().publicUrl && req.get("host")) $set["value.publicUrl"] = `${req.protocol}://${req.get("host")}`;
+    if (!Object.keys($set).length) return;
+    await P().PlatformConfig().updateOne({ key: "settings" }, { $set: { ...$set, updatedBy: by } });
+    tenancy.invalidateSettings();
+    await tenancy.platformSettings({ fresh: true });
   } catch (e) { console.warn("⚠️  Setup: could not remember the front-end address:", e.message); }
 }
 
@@ -164,26 +169,24 @@ router.post("/setup/admin", limit("admin", 20), async (req, res) => {
   if (busy) return res.status(409).json({ success: false, message: "Setup is already running — wait a moment." });
   busy = true;
   try {
-    const { User } = models();
     if (await hasAdmin()) { setup.setPhase("ready"); return res.status(409).json({ success: false, message: "Setup is already complete — sign in instead." }); }
-    const taken = await User.findOne({ $or: [{ username: a.username }, { useremail: a.email }] }).lean();
-    if (taken) return res.status(409).json({ success: false, message: "A user with that username or email already exists." });
-    const user = await User.create({
-      username: a.username, useremail: a.email,
-      userNumber: a.phone || `0000${Date.now()}`.slice(-12),
-      password: a.password, role: "admin",
+    const admin = await P().PlatformAdmin().create({
+      email: a.email, name: a.username, password: await require("../services/passwords").hash(a.password), role: "owner", lastLoginAt: new Date(),
     });
-    const S = require("../services/settings");
-    if (a.company) await S.saveSettings({ brand: { name: a.company } }, a.username);
-    await rememberDeployment(req, a.username);
+    if (a.company) {
+      await P().PlatformConfig().updateOne({ key: "settings" }, { $set: { "value.platformName": a.company, updatedBy: a.email } });
+      tenancy.invalidateSettings();
+    }
+    await rememberDeployment(req, a.email);
+    await P().audit(a.email, "admin.claim_owner", { ip: req.ip, details: { via: "setup wizard" } });
     setup.setPhase("ready");
-    console.log(`🛠  Setup complete: first admin "${a.username}" created`);
-    user.lastLoginAt = new Date(); await user.save();
-    res.json({ success: true, accessToken: signToken(user), user: user.toJSON(), settings: S.publicView(await S.getSettings({ fresh: true })) });
+    console.log(`🛠  Setup complete: platform owner ${a.email} created — open #/admin`);
+    const token = jwt.sign({ scope: "platform", pid: String(admin._id), role: "owner" }, env.jwtSecret, { expiresIn: "8h" });
+    res.json({ success: true, platformToken: token, admin: admin.toJSON() });
   } catch (e) {
     console.error("setup admin failed:", e);
     const dup = e && e.code === 11000;
-    res.status(dup ? 409 : 500).json({ success: false, message: dup ? "A user with that username, email or phone number already exists." : "Could not create the admin account — check the server log." });
+    res.status(dup ? 409 : 500).json({ success: false, message: dup ? "That admin already exists." : "Could not create the owner account — check the server log." });
   } finally { busy = false; }
 });
 

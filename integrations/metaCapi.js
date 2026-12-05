@@ -1,19 +1,20 @@
 // Meta Conversions API — reports CRM stage changes back to Meta so ad campaigns
 // optimise for lead QUALITY. Which stage sends which event is configured in
 // Settings → Pipeline → "Meta event" (e.g. Qualified → Lead, Won → Purchase).
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const axios = require("axios");
 
 const cfg = () => ({
-  version: process.env.META_CAPI_API_VERSION || "v21.0",
-  datasetId: process.env.META_CAPI_DATASET_ID,
-  token: process.env.META_CAPI_ACCESS_TOKEN,
-  testCode: process.env.META_CAPI_TEST_EVENT_CODE || null,
-  leadSource: process.env.META_CAPI_LEAD_EVENT_SOURCE || "CRM",
-  eventSource: process.env.META_CAPI_EVENT_SOURCE || "generic-crm",
-  ctwaDataset: process.env.META_CTWA_DATASET_ID,
-  ctwaToken: process.env.META_CTWA_ACCESS_TOKEN,
-  waba: process.env.WABA_ID,
-  waToken: process.env.WHATSAPP_TOKEN,
+  version: tenv.META_CAPI_API_VERSION || "v21.0",
+  datasetId: tenv.META_CAPI_DATASET_ID,
+  token: tenv.META_CAPI_ACCESS_TOKEN,
+  testCode: tenv.META_CAPI_TEST_EVENT_CODE || null,
+  leadSource: tenv.META_CAPI_LEAD_EVENT_SOURCE || "CRM",
+  eventSource: tenv.META_CAPI_EVENT_SOURCE || "generic-crm",
+  ctwaDataset: tenv.META_CTWA_DATASET_ID,
+  ctwaToken: tenv.META_CTWA_ACCESS_TOKEN,
+  waba: tenv.WABA_ID,
+  waToken: tenv.WHATSAPP_TOKEN,
 });
 
 const isConfigured = () => {

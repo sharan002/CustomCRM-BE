@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // Monthly goals per sales rep (Daily Report → targets).
 const targetSchema = new mongoose.Schema({
@@ -10,4 +11,4 @@ const targetSchema = new mongoose.Schema({
 }, { timestamps: true });
 targetSchema.index({ user: 1, month: 1 }, { unique: true });
 
-module.exports = { Target: mongoose.models.Target || mongoose.model("Target", targetSchema) };
+module.exports = { Target: tenantModel("Target", targetSchema) };

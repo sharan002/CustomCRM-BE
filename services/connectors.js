@@ -1,100 +1,92 @@
-// Connector store — lets an admin paste API keys / URLs in the CRM instead of editing .env by hand.
+// Connector store — each workspace's admin pastes its own API keys / IDs in Settings → Connectors.
 //
-//   • Values are saved in MongoDB (Settings doc "connectors"); secrets are AES-256-GCM encrypted at rest.
-//   • On save they are applied to process.env + the shared `env` object immediately (no restart),
-//     and (best effort) written into the backend .env file so the file stays the readable source of truth.
-//   • On boot, values saved here override .env — so the configuration travels with the database.
-//   • MONGO_URI is the exception: it is needed BEFORE the database is reachable, so it lives in .env only
-//     and takes effect after a restart.
+//   • Values are saved in the WORKSPACE's own database (Settings doc "connectors"); secrets are AES-256-GCM encrypted.
+//   • They are cached per workspace and handed to config/tenantEnv through the request context — they never touch
+//     process.env or the server's .env file, so one workspace can never read or use another's credentials.
+//   • Platform-level values (database, public domain, allowed origins, file storage, shared AI / Meta app) are managed
+//     in the admin panel (#/admin → Platform settings) or the server's .env — never by a workspace.
+//   • After every save the workspace's webhook routing (phone number / page / verify token / lead key) is refreshed,
+//     so the shared endpoints on the platform domain deliver events to the right workspace.
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 const env = require("../config/env");
 const R = require("../config/connectorRegistry");
+const tenv = require("../config/tenantEnv");
+const tenancy = require("./tenancy");
+const box = require("./secretBox");
 
+const { encrypt, decrypt, encryptionSource } = box;
 const DOC_KEY = "connectors";
 const ENV_PATH = process.env.ENV_FILE_PATH ? path.resolve(process.env.ENV_FILE_PATH) : path.join(__dirname, "..", ".env");
 const writeEnvEnabled = () => !/^(0|false|no|off)$/i.test(process.env.CONNECTORS_WRITE_ENV || "");
 const truthy = (v) => /^(1|true|yes|on)$/i.test(String(v || ""));
 
 const Settings = () => require("../models").Settings; // lazy: keeps this file importable without a DB connection
-
-// ── Encryption ──────────────────────────────────────────────────────────────
-const keyCache = new Map();
-function encKey() {
-  const secret = process.env.CONNECTORS_ENC_KEY || env.jwtSecret;
-  if (!secret) throw new Error("No encryption key available (set CONNECTORS_ENC_KEY or JWT_SECRET)");
-  if (!keyCache.has(secret)) keyCache.set(secret, crypto.scryptSync(secret, "generic-crm/connectors/v1", 32));
-  return keyCache.get(secret);
-}
-const encryptionSource = () => (process.env.CONNECTORS_ENC_KEY ? "CONNECTORS_ENC_KEY" : "JWT_SECRET");
-
-function encrypt(plain) {
-  const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv("aes-256-gcm", encKey(), iv);
-  const ct = Buffer.concat([c.update(String(plain), "utf8"), c.final()]);
-  return `v1:${iv.toString("base64")}:${c.getAuthTag().toString("base64")}:${ct.toString("base64")}`;
-}
-function decrypt(blob) {
-  const [ver, iv, tag, ct] = String(blob).split(":");
-  if (ver !== "v1" || !iv || !tag || !ct) throw new Error("Unrecognised ciphertext");
-  const d = crypto.createDecipheriv("aes-256-gcm", encKey(), Buffer.from(iv, "base64"));
-  d.setAuthTag(Buffer.from(tag, "base64"));
-  return Buffer.concat([d.update(Buffer.from(ct, "base64")), d.final()]).toString("utf8");
-}
-
-// ── State ───────────────────────────────────────────────────────────────────
-let stored = {};              // KEY -> { at, by }   (metadata only, for the UI)
-let applied = new Set();      // keys we pushed from the DB into process.env
-let decryptFailed = new Set();
-let lastStamp = 0;
-const bootValues = {};        // value of restart-only keys at boot, to tell when a restart is pending
-const pendingRestart = new Set();
-let timer = null;
-
-const restartKeys = () => R.GROUPS.flatMap((g) => g.fields.filter((f) => f.restart || g.bootstrap).map((f) => f.key));
-
-function refreshPending() {
-  for (const k of restartKeys()) {
-    if ((process.env[k] || "") !== (bootValues[k] || "")) pendingRestart.add(k); else pendingRestart.delete(k);
-  }
-}
-
 async function readDoc() { return Settings().findOne({ key: DOC_KEY }).lean(); }
 
-function applyDoc(doc, { first = false } = {}) {
+// ── Per-workspace cache ─────────────────────────────────────────────────────
+const tenantStates = new Map(); // tenantId -> { values, stored, failed, at }
+const TTL = 30 * 1000;
+
+function decodeDoc(doc) {
   const values = {}, meta = {}, failed = new Set();
   for (const [k, it] of Object.entries(doc?.value?.items || {})) {
-    const field = R.getField(k);
-    if (!field || R.groupOfField(k).bootstrap) continue; // unknown/stale keys and .env-only keys are never taken from the DB
+    if (!R.getField(k) || tenv.PLATFORM_KEYS.has(k)) continue; // unknown / platform-level keys are never taken from a workspace
     try { values[k] = it.enc ? decrypt(it.v) : String(it.v ?? ""); meta[k] = { at: it.at, by: it.by }; }
     catch { failed.add(k); }
   }
-  for (const k of applied) if (!(k in values) && !failed.has(k)) delete process.env[k]; // removed by another instance
-  applied = new Set([...Object.keys(values), ...[...failed].filter((k) => applied.has(k))]); // an unreadable value never wipes a working one
-  for (const [k, val] of Object.entries(values)) {
-    if (first && process.env[k] !== undefined && process.env[k] !== val) console.log(`ℹ️  Connector ${k}: using the value saved in the CRM (overrides .env)`);
-    process.env[k] = val;
-  }
-  stored = meta;
-  decryptFailed = failed;
-  if (failed.size) console.warn(`⚠️  Could not decrypt saved connector value(s): ${[...failed].join(", ")} — was CONNECTORS_ENC_KEY / JWT_SECRET changed? Re-enter them in Settings → Connectors.`);
-  env.reload();
-  lastStamp = doc?.updatedAt ? +new Date(doc.updatedAt) : 0;
+  return { values, stored: meta, failed };
 }
 
-async function init() {
-  applyDoc(await readDoc(), { first: true });
-  for (const k of restartKeys()) bootValues[k] = process.env[k] || "";
-  // Other backend instances (scale-out) pick up changes within a minute.
-  timer = setInterval(async () => {
-    try {
-      const d = await Settings().findOne({ key: DOC_KEY }).select("updatedAt").lean();
-      if ((d?.updatedAt ? +new Date(d.updatedAt) : 0) !== lastStamp) applyDoc(await readDoc());
-    } catch (e) { console.error("connector refresh failed:", e.message); }
-  }, 60 * 1000);
-  timer.unref();
-  console.log(`🔌 Connectors loaded (${applied.size} saved value${applied.size === 1 ? "" : "s"}; .env write-through ${writeEnvEnabled() ? "on" : "off"})`);
+async function loadTenantConfig(tenant, { force = false } = {}) {
+  const cur = tenantStates.get(tenant.id);
+  if (!force && cur && Date.now() - cur.at < TTL) return cur.values;
+  const doc = await tenancy.als.run({ tenant, config: null }, () => readDoc());
+  const st = { ...decodeDoc(doc), at: Date.now() };
+  if (st.failed.size) console.warn(`⚠️  Workspace ${tenant.slug}: could not decrypt ${[...st.failed].join(", ")} — was CONNECTORS_ENC_KEY / JWT_SECRET changed? Re-enter them in Connectors.`);
+  tenantStates.set(tenant.id, st);
+  return st.values;
+}
+tenancy.setConfigLoader((t) => loadTenantConfig(t));
+
+const current = () => {
+  const t = tenancy.currentTenant();
+  if (!t) throw Object.assign(new Error("No workspace selected"), { status: 400 });
+  return t;
+};
+const stateNow = () => {
+  const st = tenantStates.get(current().id);
+  return { stored: st?.stored || {}, failed: st?.failed || new Set(), own: st?.values || {} };
+};
+
+// Which connectors / fields a workspace sees: platform-managed and server-set ones are hidden, and connectors of
+// features outside the plan are left out.
+const FEATURE_OF_GROUP = { whatsapp: "whatsapp", metaAds: "metaAds", attendance: "attendance" };
+function groupFor(groupOrId) {
+  const group = typeof groupOrId === "string" ? R.getGroup(groupOrId) : groupOrId;
+  if (!group || group.bootstrap) return null;
+  const t = tenancy.currentTenant();
+  if (!t) return null;
+  const feat = FEATURE_OF_GROUP[group.id];
+  if (feat && !t.features?.[feat]) return null;
+  const fields = group.fields.filter((f) => !tenv.HIDDEN_KEYS.has(f.key) && !f.hidden);
+  if (!fields.length) return null;
+  return fields.length === group.fields.length ? group : { ...group, fields };
+}
+
+// Copies the values a pre-SaaS installation kept in .env into its own workspace database (once), so that workspace
+// keeps working exactly as before now that .env is no longer read for workspace settings. Run inside that workspace.
+async function adoptEnvValues(by = "migration") {
+  const doc = await readDoc();
+  const have = new Set(Object.keys(doc?.value?.items || {}));
+  const values = {};
+  for (const k of tenv.TENANT_KEYS) {
+    if (tenv.SERVER_KEYS.has(k) || have.has(k)) continue;
+    const v = process.env[k];
+    if (v !== undefined && String(v).trim() !== "") values[k] = String(v).trim();
+  }
+  if (Object.keys(values).length) await saveValues(values, { by });
+  return Object.keys(values);
 }
 
 // ── .env file writer ────────────────────────────────────────────────────────
@@ -162,7 +154,7 @@ function writeEnvFile(updates) {
 }
 
 // ── Reading / presenting ────────────────────────────────────────────────────
-const effective = (key) => process.env[key] || "";
+const effective = (key) => tenv[key] || "";
 
 function mask(val) {
   if (!val) return "";
@@ -189,34 +181,48 @@ function statusOf(group) {
 }
 
 function groupView(group) {
+  group = groupFor(group) || group;
+  const { stored: st, failed, own } = stateNow();
   return {
     id: group.id, title: group.title, description: group.description, icon: group.icon, docsUrl: group.docsUrl || "",
-    bootstrap: !!group.bootstrap, testable: !!group.test, webhook: !!group.webhook, leadApi: !!group.lead, maps: !!group.maps,
+    bootstrap: false, testable: !!group.test, webhook: !!group.webhook, leadApi: !!group.lead, maps: !!group.maps,
     status: statusOf(group),
-    decryptError: group.fields.some((f) => decryptFailed.has(f.key)),
+    decryptError: group.fields.some((f) => failed.has(f.key)),
     fields: group.fields.map((f) => {
       const val = effective(f.key);
+      // a value the workspace did not save itself comes from the platform (shared AI key, platform Meta app, defaults)
+      const fromPlatform = !!val && !own[f.key];
       return {
         key: f.key, label: f.label, type: f.type, secret: !!f.secret, required: !!f.required, advanced: !!f.advanced,
-        restart: !!(f.restart || group.bootstrap), generate: f.generate || "", help: f.help || "", placeholder: f.placeholder || "",
-        isSet: !!val, source: stored[f.key] ? "crm" : val ? "env" : "none",
-        value: f.secret ? "" : val, masked: f.secret ? mask(val) : "",
-        restartPending: pendingRestart.has(f.key),
-        updatedAt: stored[f.key]?.at || null, updatedBy: stored[f.key]?.by || null,
+        restart: false, generate: f.generate || "", help: f.help || "", placeholder: f.placeholder || "",
+        isSet: !!val, source: st[f.key] ? "crm" : fromPlatform ? "platform" : "none",
+        value: f.secret ? "" : val, masked: f.secret ? (fromPlatform ? "Provided by the platform" : mask(val)) : "",
+        restartPending: false,
+        updatedAt: st[f.key]?.at || null, updatedBy: st[f.key]?.by || null,
       };
     }),
   };
 }
 
-const catalog = () => R.GROUPS.map(groupView);
-const meta = () => ({
-  envFile: { enabled: writeEnvEnabled(), path: ENV_PATH, exists: fs.existsSync(ENV_PATH) },
-  encryption: encryptionSource(),
-  publicUrl: env.publicUrl,
-  webhookUrl: `${env.publicUrl}/webhooks/meta`,
-  leadApiUrl: `${env.publicUrl}/api/public/leads`,
-  restartPending: [...pendingRestart],
-});
+const catalog = () => R.GROUPS.map(groupFor).filter(Boolean).map(groupView);
+
+// Webhook / lead API addresses shown to the workspace. The shared ones (platform domain, no workspace in the URL)
+// route by phone number / page / API key; the /t/<workspace>/ ones work too.
+const meta = () => {
+  const t = current();
+  const base = tenancy.platform().publicUrl;
+  return {
+    envFile: { enabled: false, path: "", exists: false },
+    encryption: encryptionSource(),
+    publicUrl: base,
+    webhookUrl: `${base}/webhooks/meta`,
+    leadApiUrl: `${base}/api/public/leads`,
+    workspaceWebhookUrl: `${base}/t/${t.slug}/webhooks/meta`,
+    restartPending: [],
+    workspace: t.slug,
+    whatsappMode: tenv.WA_CONNECT_MODE || "",
+  };
+};
 
 // ── Validation ──────────────────────────────────────────────────────────────
 function normalize(field, raw) {
@@ -252,39 +258,47 @@ function plan(group, values = {}, clear = []) {
   return { set, del: [...del], errors };
 }
 
-async function save(group, { set, del }, username) {
-  const keys = [...Object.keys(set), ...del];
-  const updates = { ...set, ...Object.fromEntries(del.map((k) => [k, null])) };
-
-  if (group.bootstrap) {
-    // .env-only (the database may not even be reachable with the old value)
-    const r = writeEnvFile(updates);
-    if (!r.written) throw Object.assign(new Error(r.disabled ? "Writing the .env file is switched off (CONNECTORS_WRITE_ENV=false), so this value cannot be saved from the CRM. Set MONGO_URI in your hosting environment instead." : r.error), { status: 409 });
-    for (const [k, val] of Object.entries(updates)) { if (val === null) delete process.env[k]; else process.env[k] = val; }
-    refreshPending();
-    console.log(`🔧 Connector "${group.id}" updated by ${username}: ${keys.join(", ")} (restart required)`);
-    return { envFile: r, restartRequired: true };
-  }
-
+// Writes values (any registry key, including server-set ones) into the current workspace. clear: keys to remove.
+async function saveValues(set = {}, { by = "system", clear = [] } = {}) {
+  const t = current();
   const S = Settings();
-  try { await S.updateOne({ key: DOC_KEY }, { $setOnInsert: { value: { items: {} }, updatedBy: username } }, { upsert: true }); }
+  try { await S.updateOne({ key: DOC_KEY }, { $setOnInsert: { value: { items: {} }, updatedBy: by } }, { upsert: true }); }
   catch (e) { if (e.code !== 11000) throw e; } // another request created it first
   const $set = {}, $unset = {};
-  const fields = new Map(group.fields.map((f) => [f.key, f]));
-  for (const [k, val] of Object.entries(set)) $set[`value.items.${k}`] = { v: fields.get(k).secret ? encrypt(val) : val, enc: !!fields.get(k).secret, at: new Date().toISOString(), by: username };
-  for (const k of del) $unset[`value.items.${k}`] = "";
+  for (const [k, val] of Object.entries(set)) {
+    const f = R.getField(k);
+    if (!f || tenv.PLATFORM_KEYS.has(k)) continue;
+    $set[`value.items.${k}`] = { v: f.secret ? encrypt(val) : val, enc: !!f.secret, at: new Date().toISOString(), by };
+  }
+  for (const k of clear) if (R.getField(k)) $unset[`value.items.${k}`] = "";
   const op = {};
-  if (Object.keys($set).length) op.$set = { ...$set, updatedBy: username };
+  if (Object.keys($set).length) op.$set = { ...$set, updatedBy: by };
   if (Object.keys($unset).length) op.$unset = $unset;
   if (Object.keys(op).length) await S.updateOne({ key: DOC_KEY }, op);
-
-  for (const k of del) delete process.env[k];          // cleared ⇒ unset everywhere (DB, .env and memory)
-  applyDoc(await readDoc());
-  refreshPending();
-  const envFile = writeEnvFile(updates);
-  const restartRequired = keys.some((k) => pendingRestart.has(k));
-  console.log(`🔧 Connector "${group.id}" updated by ${username}: ${keys.join(", ")}${restartRequired ? " (restart required for some)" : ""}`);
-  return { envFile, restartRequired };
+  const values = await loadTenantConfig(t, { force: true });
+  const st = tenancy.store();
+  if (st) st.config = values; // the rest of this request already sees the new values
+  await require("./routing").sync(t, values).catch((e) => console.error(`routing sync failed (${t.slug}):`, e.message));
+  return values;
 }
 
-module.exports = { init, catalog, groupView, meta, plan, save, normalize, effective, encryptionSource, ENV_PATH, truthy, writeEnvFile, writeEnvEnabled, _test: { applyEnvUpdates, formatEnvValue, encrypt, decrypt, mask } };
+async function save(group, { set, del }, username) {
+  const keys = [...Object.keys(set), ...del];
+  const visible = groupFor(group);
+  if (!visible || keys.some((k) => !visible.fields.some((f) => f.key === k))) {
+    throw Object.assign(new Error("This setting is managed by the platform."), { status: 403 });
+  }
+  const t = current();
+  await saveValues(set, { by: username, clear: del });
+  console.log(`🔧 Connector "${group.id}" updated in workspace ${t.slug} by ${username}: ${keys.join(", ")}`);
+  return { envFile: { written: false, unchanged: true }, restartRequired: false };
+}
+
+// Kept for older callers: workspaces no longer load anything at boot.
+async function init() {}
+
+module.exports = {
+  init, catalog, groupView, groupFor, meta, plan, save, saveValues, adoptEnvValues, normalize, effective, encryptionSource,
+  ENV_PATH, truthy, writeEnvFile, writeEnvEnabled, loadTenantConfig, encrypt, decrypt,
+  _test: { applyEnvUpdates, formatEnvValue, encrypt, decrypt, mask },
+};

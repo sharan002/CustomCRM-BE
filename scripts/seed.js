@@ -29,5 +29,9 @@ async function bootstrap() {
 module.exports = { bootstrap };
 
 if (require.main === module) {
-  mongoose.connect(env.mongoUri).then(bootstrap).then(() => mongoose.disconnect()).catch((e) => { console.error(e); process.exit(1); });
+  const tenancy = require("../services/tenancy");
+  mongoose.connect(env.mongoUri)
+    .then(() => tenancy.init())
+    .then(() => tenancy.runLegacy(bootstrap))
+    .then(() => mongoose.disconnect()).catch((e) => { console.error(e); process.exit(1); });
 }

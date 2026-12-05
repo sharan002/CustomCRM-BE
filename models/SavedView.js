@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // A saved lead filter ("Custom view" in Zoho terms).
 //   filters: the same object the Leads screen sends to POST /leads/query
@@ -12,4 +13,4 @@ const savedViewSchema = new mongoose.Schema({
   columns: { type: [String], default: [] },
 }, { timestamps: true });
 
-module.exports = { SavedView: mongoose.models.SavedView || mongoose.model("SavedView", savedViewSchema) };
+module.exports = { SavedView: tenantModel("SavedView", savedViewSchema) };

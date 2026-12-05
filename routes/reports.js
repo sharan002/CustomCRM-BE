@@ -6,7 +6,6 @@ const ai = require("../services/ai");
 const env = require("../config/env");
 const { dateString, dayBounds, addDays } = require("../services/time");
 
-const tz = env.timezone;
 const scopeOf = (req) => (req.user.role === "admin" ? {} : { assignedTo: req.user.username });
 const actScopeOf = (req) => (req.user.role === "admin" ? {} : { user: req.user.username });
 const toMap = (rows, f = (x) => x.n) => Object.fromEntries(rows.map((r) => [r._id ?? "", f(r)]));
@@ -34,7 +33,7 @@ router.post("/dashboard", auth, async (req, res) => {
       noRemarks: [{ $match: { pipeline: { $in: open }, remarks: { $size: 0 } } }, { $count: "n" }],
       overdue: [{ $match: { pipeline: { $in: open }, reminder: { $lt: new Date(), $ne: null } } }, { $count: "n" }],
       dueToday: [{ $match: { pipeline: { $in: open }, reminder: { $gte: todayStart, $lte: todayEnd } } }, { $count: "n" }],
-      trend: [{ $match: { createdAt: { $gte: dayBounds(addDays(today, -13)).start } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: tz } }, n: { $sum: 1 } } }],
+      trend: [{ $match: { createdAt: { $gte: dayBounds(addDays(today, -13)).start } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: env.timezone } }, n: { $sum: 1 } } }],
     } }]);
 
     const reminders = await Lead.find({ ...scope, pipeline: { $in: open }, reminder: { $ne: null, $lte: todayEnd } })
@@ -144,14 +143,14 @@ async function periodStats(req, from, to) {
   const created = { ...scope, createdAt: { $gte: start, $lte: end } };
 
   const [series, bySource, byProduct, byRep, funnel, byTemp, activityByDay, wonSeries, revenue] = await Promise.all([
-    Lead.aggregate([{ $match: created }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: tz } }, n: { $sum: 1 } } }]),
+    Lead.aggregate([{ $match: created }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: env.timezone } }, n: { $sum: 1 } } }]),
     Lead.aggregate([{ $match: created }, { $group: { _id: "$source", leads: { $sum: 1 }, won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } }, lost: { $sum: { $cond: [{ $in: ["$pipeline", [...lost, ...junk]] }, 1, 0] } } } }, { $sort: { leads: -1 } }]),
     Lead.aggregate([{ $match: created }, { $group: { _id: "$product", leads: { $sum: 1 }, won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } } } }, { $sort: { leads: -1 } }, { $limit: 15 }]),
     Lead.aggregate([{ $match: created }, { $group: { _id: "$assignedTo", leads: { $sum: 1 }, won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } }, value: { $sum: { $cond: [{ $in: ["$pipeline", won] }, "$deal.value", 0] } } } }, { $sort: { leads: -1 } }]),
     Lead.aggregate([{ $match: created }, { $group: { _id: "$pipeline", n: { $sum: 1 } } }]),
     Lead.aggregate([{ $match: created }, { $group: { _id: "$temperature", n: { $sum: 1 } } }]),
-    Activity.aggregate([{ $match: { ...actScopeOf(req), at: { $gte: start, $lte: end }, type: { $in: ["remark", "stage_change", "message"] } } }, { $group: { _id: { d: { $dateToString: { format: "%Y-%m-%d", date: "$at", timezone: tz } }, t: "$type" }, n: { $sum: 1 } } }]),
-    Lead.aggregate([{ $match: { ...scope, wonAt: { $gte: start, $lte: end } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$wonAt", timezone: tz } }, n: { $sum: 1 }, value: { $sum: "$deal.value" } } }]),
+    Activity.aggregate([{ $match: { ...actScopeOf(req), at: { $gte: start, $lte: end }, type: { $in: ["remark", "stage_change", "message"] } } }, { $group: { _id: { d: { $dateToString: { format: "%Y-%m-%d", date: "$at", timezone: env.timezone } }, t: "$type" }, n: { $sum: 1 } } }]),
+    Lead.aggregate([{ $match: { ...scope, wonAt: { $gte: start, $lte: end } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$wonAt", timezone: env.timezone } }, n: { $sum: 1 }, value: { $sum: "$deal.value" } } }]),
     Lead.aggregate([{ $match: { ...scope, "deal.installments.status": "Paid" } }, { $unwind: "$deal.installments" }, { $match: { "deal.installments.status": "Paid", "deal.installments.paidAt": { $gte: start, $lte: end } } }, { $group: { _id: null, collected: { $sum: "$deal.installments.amount" } } }]),
   ]);
 

@@ -1,19 +1,24 @@
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const OpenAI = require("openai");
 const env = require("../config/env");
 const { getSettings } = require("./settings");
 
-let client = null;
-let clientSig = "";
+// One client per key/endpoint (each workspace may bring its own key). The endpoint is always passed explicitly so a
+// workspace never inherits the platform's OPENAI_BASE_URL through the SDK's own process.env lookup.
+const clients = new Map();
 function getClient() {
   if (!env.hasOpenAI) {
     const e = new Error("AI is not configured. Add your OpenAI API key in Settings → Connectors.");
     e.status = 503;
     throw e;
   }
-  // Rebuilt when the key / endpoint changes so a key pasted in Settings → Connectors works immediately.
-  const sig = `${env.openai.apiKey}|${process.env.OPENAI_BASE_URL || ""}`;
-  if (!client || sig !== clientSig) { client = new OpenAI({ apiKey: env.openai.apiKey }); clientSig = sig; }
-  return client;
+  const baseURL = tenv.OPENAI_BASE_URL || "https://api.openai.com/v1";
+  const sig = `${env.openai.apiKey}|${baseURL}`;
+  if (!clients.has(sig)) {
+    if (clients.size > 200) clients.clear();
+    clients.set(sig, new OpenAI({ apiKey: env.openai.apiKey, baseURL }));
+  }
+  return clients.get(sig);
 }
 
 async function model() {

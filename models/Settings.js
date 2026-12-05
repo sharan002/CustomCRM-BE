@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 // Single-document workspace configuration (key = "workspace").
 const settingsSchema = new mongoose.Schema({
@@ -7,4 +8,4 @@ const settingsSchema = new mongoose.Schema({
   updatedBy: { type: String, default: "" },
 }, { timestamps: true });
 
-module.exports = { Settings: mongoose.models.Settings || mongoose.model("Settings", settingsSchema) };
+module.exports = { Settings: tenantModel("Settings", settingsSchema) };

@@ -28,6 +28,8 @@ const setup = require("./services/setup");
 const boot = require("./services/boot");
 const realtime = require("./services/realtime");
 const { auth, requireAdmin } = require("./middleware/auth");
+const { tenantContext } = require("./middleware/tenant");
+const tenancy = require("./services/tenancy");
 const wa = require("./integrations/whatsapp");
 
 const app = express();
@@ -55,11 +57,19 @@ app.use(cookieParser());
 app.use(express.json({ limit: "5mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true }));
 
-app.get("/health", (req, res) => res.json({ ok: true, db: mongoose.connection.readyState === 1, ai: env.hasOpenAI, whatsapp: wa.isConfigured(), setup: setup.phase(), time: new Date() }));
+app.get("/health", (req, res) => res.json({ ok: true, db: mongoose.connection.readyState === 1, setup: setup.phase(), time: new Date() }));
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 app.use(setup.gate);                        // until the first-run wizard is finished only /health and /setup/* answer
 app.use(require("./routes/setup"));
+// SaaS control plane (no workspace context): admin panel API + public sign-up / password reset
+app.use(require("./routes/platform"));
+app.use(require("./routes/saas"));
+// Shared endpoints on the platform domain (one webhook URL / lead API for all workspaces; routed by id / key)
+app.use(require("./routes/sharedWebhooks"));
+// Everything below runs inside ONE workspace's context (its own database, connectors and socket rooms).
+app.use(tenantContext);
+app.use(require("./routes/saas").account);
 app.use(require("./routes/auth"));
 app.use(require("./routes/staff"));
 app.use(require("./routes/settings"));
@@ -71,6 +81,8 @@ app.use(require("./routes/ai"));
 app.use(require("./routes/chat"));
 app.use(require("./routes/messaging"));
 app.use(require("./routes/webhooks"));
+app.use(require("./routes/whatsappConnect")); // one-click WhatsApp (Meta Embedded Signup)
+app.use(require("./routes/metaConnect"));     // one-click Meta Ads / Lead Ads / Pixel (Facebook Login)
 
 // Connected apps (credentials come from .env only)
 app.use("/whatsapp/templates", auth, require("./routes/whatsappTemplates"));
@@ -102,24 +114,34 @@ const io = new SocketServer(server, { cors: {
   methods: ["GET", "POST"], credentials: !env.corsOrigins.includes("*"),
 } });
 realtime.setIo(io);
-io.use((socket, next) => {
+app.set("io", realtime.scoped); // routes that emit through req.app.get("io") only reach their own workspace
+io.use(async (socket, next) => {
   try {
     const payload = jwt.verify(socket.handshake.auth?.token || "", env.jwtSecret);
+    if (payload.scope === "platform") return next(new Error("Unauthorized"));
+    // SaaS: the socket belongs to the workspace in its token (tokens from before SaaS mode → the main workspace)
+    const tenant = !tenancy.isReady() ? null : payload.tid ? await tenancy.getTenant({ id: payload.tid }) : tenancy.legacyTenant();
+    if (!tenant || tenant.status !== "active") return next(new Error("Unauthorized"));
     socket.user = payload;
+    socket.tenant = tenant;
     next();
   } catch { next(new Error("Unauthorized")); }
 });
 io.on("connection", (socket) => {
   const { username, role } = socket.user;
-  socket.join("crm-group");
-  socket.join(`user:${username}`);
-  socket.join(`role:${role}`);
+  const room = (s) => `t:${socket.tenant.id}${s ? `:${s}` : ""}`;
+  socket.join(room(""));
+  socket.join(room("crm-group"));
+  socket.join(room(`user:${username}`));
+  socket.join(room(`role:${role}`));
   socket.on("send_message", async ({ message }) => {
     const text = String(message || "").trim().slice(0, 2000);
     if (!text) return;
     try {
-      const msg = await GroupMessage.create({ sender: username, message: text });
-      io.to("crm-group").emit("new_message", { _id: msg._id, sender: msg.sender, message: msg.message, timestamp: msg.timestamp });
+      await tenancy.runAs(socket.tenant, async () => {
+        const msg = await GroupMessage.create({ sender: username, message: text });
+        io.to(room("crm-group")).emit("new_message", { _id: msg._id, sender: msg.sender, message: msg.message, timestamp: msg.timestamp });
+      });
     } catch (e) { console.error("group chat save failed:", e.message); }
   });
 });
@@ -137,9 +159,11 @@ if (freshInstall) {
       console.log("✅ Connected to MongoDB");
       await boot.startServices();
       // No admin yet (and none to create from ADMIN_* in .env) → the wizard creates it.
-      setup.setPhase((await User.exists({ role: "admin" })) ? "ready" : "needs-admin");
+      // ready once the platform has an owner (or this database already holds a CRM); otherwise the wizard creates one
+      const hasOwner = !!tenancy.legacyTenant() || !!(await require("./models/platform").PlatformAdmin().exists({}));
+      setup.setPhase(hasOwner ? "ready" : "needs-admin");
       server.listen(env.port, () => {
-        console.log(`🚀 Generic CRM API on http://localhost:${env.port}  (AI: ${env.hasOpenAI ? "on" : "off"}, WhatsApp: ${wa.isConfigured() ? "on" : "off"})`);
+        console.log(`🚀 CRM SaaS API on http://localhost:${env.port}  (public URL: ${tenancy.platform().publicUrl || "not set"})`);
         if (!setup.isReady()) setup.announce(env.port);
       });
     })

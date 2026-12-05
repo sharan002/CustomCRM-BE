@@ -1,4 +1,5 @@
 // Turns inbound events (WhatsApp messages, Meta Lead Ads, public form posts) into CRM leads.
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const axios = require("axios");
 const env = require("../config/env");
 const { Lead, TempLead, User } = require("../models");
@@ -45,8 +46,10 @@ async function handleWhatsAppValue(value) {
       if (staff) {
         const cmd = text.trim().toLowerCase();
         if (cmd === "login" || cmd === "logout") {
-          await axios.post(`http://127.0.0.1:${env.port}/attendance/whatsapp-command`, { from: phone, command: cmd },
-            { headers: process.env.ATTENDANCE_SECRET ? { "x-attendance-secret": process.env.ATTENDANCE_SECRET } : {}, timeout: 15000 }).catch((e) => console.error("attendance command failed:", e.message));
+          const ws = require("./tenancy").currentTenant();
+          const prefix = ws ? `/t/${ws.slug}` : ""; // route the hook to this workspace
+          await axios.post(`http://127.0.0.1:${env.port}${prefix}/attendance/whatsapp-command`, { from: phone, command: cmd },
+            { headers: tenv.ATTENDANCE_SECRET ? { "x-attendance-secret": tenv.ATTENDANCE_SECRET } : {}, timeout: 15000 }).catch((e) => console.error("attendance command failed:", e.message));
         }
         continue;
       }
@@ -99,7 +102,7 @@ async function handleLeadgen(value) {
   if (await Lead.exists({ leadgenId })) return; // already processed
   const token = env.meta.pageAccessToken;
   if (!token) { console.warn("Lead Ads webhook received but META_PAGE_ACCESS_TOKEN is not set"); return; }
-  const r = await axios.get(`https://graph.facebook.com/${env.whatsapp.graphVersion}/${leadgenId}`, {
+  const r = await axios.get(`${(process.env.META_GRAPH_BASE || "https://graph.facebook.com").replace(/[/]+$/, "")}/${env.whatsapp.graphVersion}/${leadgenId}`, {
     params: { access_token: token, fields: "field_data,created_time,ad_id,ad_name,adset_id,campaign_id,campaign_name,form_id" },
   });
   const d = r.data || {};

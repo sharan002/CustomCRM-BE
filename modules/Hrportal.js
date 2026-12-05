@@ -19,39 +19,43 @@
 // rest of the HR portal (text fields) keeps working.
 // ---------------------------------------------------------------------------
 
+const tenv = require("../config/tenantEnv"); // per-workspace connector values (SaaS)
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 const multer = require("multer");
 
 // --- S3 (optional, lazy) ---------------------------------------------------
-let s3Client = null;
 let PutObjectCommand = null;
 let GetObjectCommand = null;
 let DeleteObjectCommand = null;
-let s3InitTried = false;
-let s3Sig = "";
+const s3Clients = new Map(); // one client per region + key pair (each workspace has its own bucket/keys)
 
-// The client is rebuilt whenever the region / AWS keys change, so credentials saved in
-// Settings → Connectors take effect immediately (the AWS SDK reads them when the client is created).
+// Storage is provided by the platform (admin panel → Platform settings → File storage, or S3_* / AWS_* in .env).
+// Every workspace writes under its own folder  t/<workspace id>/…  and only ever reads keys saved in its own records.
+// Credentials are passed explicitly, and a changed key pair takes effect immediately.
 function getS3() {
-  const sig = [process.env.S3_REGION, process.env.AWS_ACCESS_KEY_ID, process.env.AWS_SECRET_ACCESS_KEY].join("|");
-  if (s3InitTried && sig === s3Sig) return s3Client;
-  s3InitTried = true;
-  s3Sig = sig;
+  const region = tenv.S3_REGION || "us-east-1";
+  const accessKeyId = tenv.AWS_ACCESS_KEY_ID, secretAccessKey = tenv.AWS_SECRET_ACCESS_KEY;
+  if (!(accessKeyId && secretAccessKey)) return null;
+  const sig = [region, accessKeyId, secretAccessKey].join("|");
+  if (s3Clients.has(sig)) return s3Clients.get(sig);
+  let client = null;
   try {
     const aws = require("@aws-sdk/client-s3");
     PutObjectCommand = aws.PutObjectCommand;
     GetObjectCommand = aws.GetObjectCommand;
     DeleteObjectCommand = aws.DeleteObjectCommand;
-    if (s3Client && s3Client.destroy) s3Client.destroy();
-    s3Client = new aws.S3Client({ region: process.env.S3_REGION || "us-east-1" });
+    client = new aws.S3Client({ region, ...(accessKeyId && secretAccessKey ? { credentials: { accessKeyId, secretAccessKey } } : {}) });
   } catch (err) {
     console.warn("[HrPortal] AWS SDK unavailable:", err.message || err);
-    s3Client = null;
   }
-  return s3Client;
+  if (s3Clients.size > 100) s3Clients.clear();
+  s3Clients.set(sig, client);
+  return client;
 }
 
-const s3Bucket = () => process.env.S3_BUCKET;
+const s3Bucket = () => tenv.S3_BUCKET;
+const workspaceFolder = () => { const t = require("../services/tenancy").currentTenant(); return t ? `t/${t.id}/` : ""; };
 
 async function s3Upload(buffer, key, contentType) {
   const client = getS3();
@@ -166,13 +170,13 @@ const hrEmployeeSchema = new mongoose.Schema(
 );
 
 const HrEmployee =
-  mongoose.models.HrEmployee || mongoose.model("HrEmployee", hrEmployeeSchema);
+  tenantModel("HrEmployee", hrEmployeeSchema);
 
 // --- helpers ------------------------------------------------------------
-const upload = multer({
+const upload = require("../services/tenancy").wrapUpload(multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB / file
-});
+}));
 
 const EDITABLE_FIELDS = [
   "name",
@@ -362,7 +366,7 @@ function registerHrPortalRoutes(app, auth) {
       if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
 
       const ext = (req.file.mimetype.split("/")[1] || "jpg").replace("jpeg", "jpg");
-      const key = `hrportal/${emp._id}/photo_${Date.now()}.${ext}`;
+      const key = `${workspaceFolder()}hrportal/${emp._id}/photo_${Date.now()}.${ext}`;
       const up = await s3Upload(req.file.buffer, key, req.file.mimetype);
       if (!up.uploaded) return res.status(500).json({ success: false, message: up.error || "Upload failed" });
 
@@ -404,7 +408,7 @@ function registerHrPortalRoutes(app, auth) {
       if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
 
       const safeName = (req.file.originalname || "document").replace(/[^\w.\-() ]+/g, "_").slice(0, 120);
-      const key = `hrportal/${emp._id}/docs/${Date.now()}_${safeName}`;
+      const key = `${workspaceFolder()}hrportal/${emp._id}/docs/${Date.now()}_${safeName}`;
       const up = await s3Upload(req.file.buffer, key, req.file.mimetype);
       if (!up.uploaded) return res.status(500).json({ success: false, message: up.error || "Upload failed" });
 

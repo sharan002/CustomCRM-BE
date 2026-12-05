@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { tenantModel } = require("../services/tenancy");
 
 const msgSchema = new mongoose.Schema({
   role: { type: String, enum: ["assistant", "user", "system"], required: true },
@@ -55,8 +56,8 @@ const assistantChatSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 module.exports = {
-  ReviewSession: mongoose.models.ReviewSession || mongoose.model("ReviewSession", reviewSessionSchema),
-  TrainingSession: mongoose.models.TrainingSession || mongoose.model("TrainingSession", trainingSessionSchema),
-  AiCache: mongoose.models.AiCache || mongoose.model("AiCache", aiCacheSchema),
-  AssistantChat: mongoose.models.AssistantChat || mongoose.model("AssistantChat", assistantChatSchema),
+  ReviewSession: tenantModel("ReviewSession", reviewSessionSchema),
+  TrainingSession: tenantModel("TrainingSession", trainingSessionSchema),
+  AiCache: tenantModel("AiCache", aiCacheSchema),
+  AssistantChat: tenantModel("AssistantChat", assistantChatSchema),
 };

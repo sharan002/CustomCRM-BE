@@ -19,10 +19,10 @@ async function wabaCurrency() {
   } catch { return ''; } // keep the default currency
 }
 
-const upload = multer({
+const upload = require("../services/tenancy").wrapUpload(multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 16 * 1024 * 1024 }, // 16MB max
-});
+}));
 
 // Middleware to ensure admin access
 const requireAdmin = (req, res, next) => {

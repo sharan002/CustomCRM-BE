@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { tenantModel } = require("../../services/tenancy");
 
 const WaTemplateComponentButtonSchema = new mongoose.Schema(
   {
@@ -106,7 +107,7 @@ WaTemplateSchema.methods.updateStatus = function (newStatus, reason = null) {
   }
 };
 
-const WaTemplate = mongoose.model('WaTemplate', WaTemplateSchema);
+const WaTemplate = tenantModel('WaTemplate', WaTemplateSchema);
 
 module.exports = {
   WaTemplate,

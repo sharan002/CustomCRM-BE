@@ -1,3 +1,4 @@
+const tenv = require("../../config/tenantEnv"); // per-workspace connector values (SaaS)
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v24.0';
 
 /**
@@ -5,14 +6,14 @@ const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v24.0';
  * Reads WABA_ID / WHATSAPP_TOKEN (+ optional META_APP_ID, WA_PHONE_NUMBER_ID, WA_EVENTS_SECRET) from .env.
  */
 function getWaConfig(tenantId = 'default') {
-  const wabaId = (process.env.WABA_ID || '').trim();
-  const token = (process.env.WHATSAPP_TOKEN || '').trim();
-  const appId = (process.env.META_APP_ID || '').trim();
-  const phoneNumberId = (process.env.WA_PHONE_NUMBER_ID || '').trim();
-  const eventsSecret = (process.env.WA_EVENTS_SECRET || '').trim();
+  const wabaId = (tenv.WABA_ID || '').trim();
+  const token = (tenv.WHATSAPP_TOKEN || '').trim();
+  const appId = (tenv.META_APP_ID || '').trim();
+  const phoneNumberId = (tenv.WA_PHONE_NUMBER_ID || '').trim();
+  const eventsSecret = (tenv.WA_EVENTS_SECRET || '').trim();
 
   if (!wabaId || !token) {
-    const err = new Error('WABA_ID or WHATSAPP_TOKEN not configured in .env');
+    const err = new Error('WhatsApp is not connected — an admin can connect it in Connectors → WhatsApp');
     err.status = 500;
     throw err;
   }
@@ -126,7 +127,7 @@ async function uploadHeaderMedia(fileBuffer, mimeType, fileName = 'sample', tena
   const appId = config.appId;
 
   if (!appId) {
-    const err = new Error('META_APP_ID is not configured in .env. Required for Meta Resumable Uploads.');
+    const err = new Error('Media uploads need the Meta App ID — add it in Connectors → WhatsApp (advanced), or connect WhatsApp with Facebook.');
     err.status = 400;
     throw err;
   }
@@ -192,7 +193,7 @@ async function getWaPhoneNumberId(tenantId = 'default') {
   const res = await metaGraphGet(`${config.wabaId}/phone_numbers?fields=id,display_phone_number,status`, tenantId);
   const numbers = res.data || [];
   if (numbers.length === 0 || !numbers[0].id) {
-    throw new Error('No WhatsApp phone numbers found attached to this WABA account. Please configure WA_PHONE_NUMBER_ID in .env.');
+    throw new Error('No WhatsApp phone numbers found on this WhatsApp Business Account. Check the phone number in Connectors → WhatsApp.');
   }
 
   return numbers[0].id;

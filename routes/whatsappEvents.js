@@ -1,3 +1,4 @@
+const tenv = require('../config/tenantEnv'); // per-workspace connector values (SaaS)
 const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
@@ -14,9 +15,9 @@ const safeEqual = (a, b) => {
  * The endpoint is DISABLED until WA_EVENTS_SECRET is set in .env — there is no default secret.
  */
 const verifySecret = (req, res, next) => {
-  const expectedSecret = (process.env.WA_EVENTS_SECRET || '').trim();
+  const expectedSecret = (tenv.WA_EVENTS_SECRET || '').trim();
   if (!expectedSecret) {
-    return res.status(503).json({ success: false, message: 'WhatsApp events endpoint disabled: set WA_EVENTS_SECRET in .env' });
+    return res.status(503).json({ success: false, message: 'WhatsApp events endpoint disabled: set the events secret in Connectors → WhatsApp (advanced)' });
   }
 
   const providedSecret =
@@ -39,7 +40,7 @@ router.get('/', (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const expectedToken = (process.env.WA_VERIFY_TOKEN || process.env.WA_EVENTS_SECRET || '').trim();
+  const expectedToken = (tenv.WA_VERIFY_TOKEN || tenv.WA_EVENTS_SECRET || '').trim();
 
   if (expectedToken && mode === 'subscribe' && safeEqual(token, expectedToken)) {
     console.log('✅ WhatsApp Webhook verified directly with Meta');

@@ -2,10 +2,13 @@ const { Settings } = require("../models");
 const { buildDefaultSettings, DEFAULT_PROMPTS, PROMPT_DEFS } = require("../config/defaults");
 const env = require("../config/env");
 
+const tenancy = require("./tenancy");
+
 const KEY = "workspace";
-let cache = null;
-let cacheAt = 0;
+// Cached per workspace (SaaS): key = tenant id.
+const caches = new Map();
 const TTL = 15 * 1000;
+const cacheKey = () => tenancy.currentTenant()?.id || "_";
 
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 function deepMerge(base, over) {
@@ -16,13 +19,15 @@ function deepMerge(base, over) {
 }
 
 async function getSettings({ fresh = false } = {}) {
-  if (!fresh && cache && Date.now() - cacheAt < TTL) return cache;
+  const k = cacheKey();
+  const c = caches.get(k);
+  if (!fresh && c && Date.now() - c.at < TTL) return c.value;
   const doc = await Settings.findOne({ key: KEY }).lean();
-  cache = deepMerge(buildDefaultSettings(), doc?.value || {});
+  const value = deepMerge(buildDefaultSettings(), doc?.value || {});
   // arrays are replaced wholesale (deepMerge handles that), but guarantee non-empty stages
-  if (!Array.isArray(cache.stages) || !cache.stages.length) cache.stages = buildDefaultSettings().stages;
-  cacheAt = Date.now();
-  return cache;
+  if (!Array.isArray(value.stages) || !value.stages.length) value.stages = buildDefaultSettings().stages;
+  caches.set(k, { value, at: Date.now() });
+  return value;
 }
 
 async function saveSettings(patch, username = "") {
@@ -30,7 +35,13 @@ async function saveSettings(patch, username = "") {
   const next = deepMerge(current, patch);
   // Only persist what differs from defaults is overkill — store the full doc.
   await Settings.findOneAndUpdate({ key: KEY }, { $set: { value: next, updatedBy: username } }, { upsert: true });
-  cache = null;
+  caches.delete(cacheKey());
+  // SaaS: keep the workspace's name in the admin panel in step with its brand name
+  const t = tenancy.currentTenant();
+  if (patch?.brand?.name && t && tenancy.isReady() && patch.brand.name !== t.name) {
+    require("../models/platform").Tenant().updateOne({ _id: t.id }, { $set: { name: String(patch.brand.name).slice(0, 80) } })
+      .then(() => tenancy.forget(t.id)).catch(() => {});
+  }
   return getSettings({ fresh: true });
 }
 
@@ -151,7 +162,8 @@ function sanitizePatch(p = {}) {
 function publicView(s) {
   const { ai, ...rest } = s;
   // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
-  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining }, timezone: env.timezone };
+  // `workspace` describes the SaaS workspace (plan, enabled features, limits, trial) so the UI can adapt.
+  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining }, timezone: env.timezone, workspace: tenancy.publicWorkspace() };
 }
 
 module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, publicView, slug, env };

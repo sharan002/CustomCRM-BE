@@ -1,14 +1,15 @@
 // WhatsApp Billing & Template Usage (read-only, Meta Graph API).
 // Needs WABA_ID + WHATSAPP_TOKEN (whatsapp_business_management) in .env.
+const tenv = require('../config/tenantEnv'); // per-workspace connector values (SaaS)
 const router = require('express').Router();
 const { auth, requireAdmin } = require('../middleware/auth');
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v24.0';
 
 const metaGraphGet = async (path) => {
-  const wabaId = (process.env.WABA_ID || '').trim();
-  const token  = (process.env.WHATSAPP_TOKEN || '').trim();
+  const wabaId = (tenv.WABA_ID || '').trim();
+  const token  = (tenv.WHATSAPP_TOKEN || '').trim();
   if (!wabaId || !token) {
-    const e = new Error('WABA_ID / WHATSAPP_TOKEN not configured in .env');
+    const e = new Error('WhatsApp is not connected — an admin can connect it in Connectors → WhatsApp');
     e.status = 500;
     throw e;
   }
@@ -49,7 +50,7 @@ router.get('/whatsapp/billing/summary', auth, requireAdmin, async (req, res) => 
     if (end <= start) {
       return res.status(400).json({ success: false, message: 'Invalid date range' });
     }
-    const wabaId = (process.env.WABA_ID || '').trim();
+    const wabaId = (tenv.WABA_ID || '').trim();
     const phoneNumberId = (req.query.phoneNumberId || req.query.phone || '').trim();
 
     // 1. Fetch available registered phone numbers
@@ -189,7 +190,7 @@ const handleWhatsAppBillingTemplates = async (req, res) => {
     if (end <= start) {
       return res.status(400).json({ success: false, message: 'Invalid date range' });
     }
-    const wabaId = (process.env.WABA_ID || '').trim();
+    const wabaId = (tenv.WABA_ID || '').trim();
 
     // 1. All templates (follow pagination)
     const templates = [];
