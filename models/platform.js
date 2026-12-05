@@ -58,6 +58,7 @@ const planSchema = new Schema({
     metaAds: { type: Boolean, default: false },
     hr: { type: Boolean, default: false },
     attendance: { type: Boolean, default: false },
+    studio: { type: Boolean, default: false },            // AI Studio: custom pages built by Claude (needs the Studio worker)
   },
   public: { type: Boolean, default: true },               // shown on the sign-up page
   active: { type: Boolean, default: true },               // can be chosen for new workspaces
@@ -99,6 +100,32 @@ const auditSchema = new Schema({
   ip: { type: String, default: "" },
 }, { timestamps: true });
 auditSchema.index({ createdAt: -1 });
+
+// AI Studio build requests (routes/studio.js ↔ the Studio worker in studio/). Kept in the platform database so one
+// worker queue serves every workspace; each job belongs to exactly one workspace (tenantId) and the worker builds it in
+// that workspace's own folder and sandbox.
+const studioJobSchema = new Schema({
+  tenantId: { type: Schema.Types.ObjectId, required: true, index: true },
+  tenantSlug: { type: String, default: "" },
+  requestedBy: { type: String, default: "" },              // username of the workspace admin
+  request: { type: String, required: true },               // what the admin asked for
+  baseJobId: { type: Schema.Types.ObjectId, default: null }, // build to start from (null = the starter template)
+  status: { type: String, enum: ["queued", "running", "built", "failed", "cancelled"], default: "queued", index: true },
+  log: { type: [{ _id: false, at: Date, text: String }], default: [] },
+  summary: { type: String, default: "" },
+  pages: { type: [{ _id: false, id: String, title: String, icon: String }], default: [] },
+  files: { type: [String], default: [] },
+  commit: { type: String, default: "" },                   // git commit of the workspace's Studio source for this build
+  costUsd: { type: Number, default: 0 },
+  turns: { type: Number, default: 0 },
+  error: { type: String, default: "" },
+  workerId: { type: String, default: "" },
+  claimedAt: { type: Date, default: null },
+  heartbeatAt: { type: Date, default: null },
+  finishedAt: { type: Date, default: null },
+}, { timestamps: true });
+studioJobSchema.index({ status: 1, createdAt: 1 });
+studioJobSchema.index({ tenantId: 1, createdAt: -1 });
 
 // One-time email links (verify email / reset password). Only a hash of the token is stored.
 const emailTokenSchema = new Schema({
@@ -164,10 +191,11 @@ const Account = model("Account", accountSchema, "accounts");
 const PlatformConfig = model("PlatformConfig", configSchema, "config");
 const Audit = model("Audit", auditSchema, "audit");
 const EmailToken = model("EmailToken", emailTokenSchema, "emailtokens");
+const StudioJob = model("StudioJob", studioJobSchema, "studiojobs");
 
 async function ensureDefaults() {
   // build the unique indexes before anything is written (a brand-new platform database has none yet)
-  await Promise.all([Tenant(), Plan(), PlatformAdmin(), Account(), PlatformConfig(), Audit(), EmailToken()].map((m) => m.init().catch((e) => console.warn(`index build (${m.modelName}):`, e.message))));
+  await Promise.all([Tenant(), Plan(), PlatformAdmin(), Account(), PlatformConfig(), Audit(), EmailToken(), StudioJob()].map((m) => m.init().catch((e) => console.warn(`index build (${m.modelName}):`, e.message))));
   if (!(await Plan().estimatedDocumentCount())) {
     await Plan().insertMany(DEFAULT_PLANS.map((p) => ({ ...p, currency: DEFAULT_PLATFORM_SETTINGS.currency })));
     console.log("🏷  SaaS: default plans created (Free, Starter, Growth) — edit them in the admin panel");
@@ -180,4 +208,4 @@ async function audit(actor, action, { tenant = null, details = null, ip = "" } =
   } catch (e) { console.error("audit log failed:", e.message); }
 }
 
-module.exports = { Tenant, Plan, PlatformAdmin, Account, PlatformConfig, Audit, EmailToken, ensureDefaults, audit, DEFAULT_PLATFORM_SETTINGS, DEFAULT_PLANS };
+module.exports = { Tenant, Plan, PlatformAdmin, Account, PlatformConfig, Audit, EmailToken, StudioJob, ensureDefaults, audit, DEFAULT_PLATFORM_SETTINGS, DEFAULT_PLANS };

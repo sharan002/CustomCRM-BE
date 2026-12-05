@@ -69,7 +69,7 @@ async function createWorkspace(input, { planKey, trialDays, source = "signup", i
       const { buildDefaultSettings } = require("../config/defaults");
       const S = require("./settings");
       const defaults = buildDefaultSettings();
-      await Settings.create({ key: "workspace", value: { ...defaults, brand: { ...defaults.brand, name: v.company } }, updatedBy: "system" });
+      await Settings.create({ key: "workspace", value: { ...defaults, brand: { ...defaults.brand, name: v.company }, onboarding: { completed: false } }, updatedBy: "system" });
       await S.getSettings({ fresh: true });
       // the workspace's own webhook verification code (used with the shared webhook address on the platform domain)
       await require("./connectors").saveValues({ WA_VERIFY_TOKEN: require("./secretBox").randomToken(18) }, { by: "system" });

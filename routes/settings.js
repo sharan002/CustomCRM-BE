@@ -15,13 +15,8 @@ router.put("/settings", auth, requireAdmin, async (req, res) => {
     const patch = S.sanitizePatch(req.body || {});
     // Safety: if a stage is removed, its leads must be moved first (so no lead is orphaned).
     if (patch.stages) {
-      const current = await S.getSettings({ fresh: true });
-      const keep = new Set(patch.stages.map((s) => s.key));
-      const removed = current.stages.filter((s) => !keep.has(s.key)).map((s) => s.key);
-      if (removed.length) {
-        const used = await Lead.aggregate([{ $match: { pipeline: { $in: removed } } }, { $group: { _id: "$pipeline", n: { $sum: 1 } } }]);
-        if (used.length) return res.status(409).json({ success: false, message: `Move the leads out of these stages before removing them: ${used.map((u) => `${u._id} (${u.n})`).join(", ")}`, stagesInUse: used });
-      }
+      const used = await S.stagesInUse(patch.stages);
+      if (used.length) return res.status(409).json({ success: false, message: `Move the leads out of these stages before removing them: ${used.map((u) => `${u._id} (${u.n})`).join(", ")}`, stagesInUse: used });
     }
     const next = await S.saveSettings(patch, req.user.username);
     res.json({ success: true, settings: S.publicView(next) });

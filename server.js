@@ -67,6 +67,8 @@ app.use(require("./routes/platform"));
 app.use(require("./routes/saas"));
 // Shared endpoints on the platform domain (one webhook URL / lead API for all workspaces; routed by id / key)
 app.use(require("./routes/sharedWebhooks"));
+// AI Studio worker API (shared secret; the worker is not a workspace user)
+app.use(require("./routes/studio").internal);
 // Everything below runs inside ONE workspace's context (its own database, connectors and socket rooms).
 app.use(tenantContext);
 app.use(require("./routes/saas").account);
@@ -78,6 +80,10 @@ app.use(require("./routes/leads"));
 app.use(require("./routes/revenue"));
 app.use(require("./routes/reports"));
 app.use(require("./routes/ai"));
+app.use(require("./routes/aiCustomize"));   // onboarding questions + "Customize with AI" (configuration only, admin only)
+app.use(require("./routes/modules"));       // records of custom modules (Patients, Properties, …)
+app.use(require("./routes/studio").router); // AI Studio requests / publish (plan feature "studio")
+app.use(require("./routes/extensions"));    // data store used by published AI Studio pages
 app.use(require("./routes/chat"));
 app.use(require("./routes/messaging"));
 app.use(require("./routes/webhooks"));

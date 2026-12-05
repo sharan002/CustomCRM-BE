@@ -1,6 +1,7 @@
 const { Settings } = require("../models");
 const { buildDefaultSettings, DEFAULT_PROMPTS, PROMPT_DEFS } = require("../config/defaults");
 const env = require("../config/env");
+const NAV = require("../config/navigation");
 
 const tenancy = require("./tenancy");
 
@@ -84,6 +85,74 @@ function findTemperature(settings, v) {
   return t ? t.key : "";
 }
 
+// Field definitions (lead custom fields and the fields of a custom module share one format).
+function sanitizeFields(list) {
+  const seen = new Set();
+  const out = [];
+  for (const f of list) {
+    if (!isObj(f)) continue;
+    const label = String(f.label || "").trim().slice(0, 80);
+    if (!label) continue;
+    let key = (slug(f.key || label) || "field").replace(/-/g, "_").slice(0, 60);
+    while (seen.has(key)) key += "_2";
+    seen.add(key);
+    const type = NAV.FIELD_TYPES.includes(f.type) ? f.type : "text";
+    out.push({
+      key, label, type,
+      options: ["select", "multiselect"].includes(type) ? [...new Set((Array.isArray(f.options) ? f.options : []).map((o) => String(o).trim().slice(0, 80)).filter(Boolean))].slice(0, 60) : [],
+      required: !!f.required, showInList: !!f.showInList, filterable: f.filterable !== false,
+      section: String(f.section || "").trim().slice(0, 60), helpText: String(f.helpText || "").trim().slice(0, 200),
+    });
+  }
+  return out;
+}
+
+// Custom record modules (Patients, Properties, Site visits…): each gets a sidebar entry "mod:<key>" and a records screen.
+function sanitizeModules(list) {
+  const seen = new Set();
+  const out = [];
+  for (const m of list) {
+    if (!isObj(m)) continue;
+    const label = String(m.label || "").trim().slice(0, NAV.LIMITS.moduleLabel);
+    if (!label) continue;
+    const base = slug(m.key || label).slice(0, 36) || `module-${out.length + 1}`;
+    let key = base;
+    for (let n = 2; seen.has(key); n++) key = `${base}-${n}`;
+    seen.add(key);
+    const fields = sanitizeFields(Array.isArray(m.fields) ? m.fields : []);
+    if (!fields.length) throw new Error(`Module "${label}" needs at least one field`);
+    if (fields.length > NAV.LIMITS.moduleFields) throw new Error(`Module "${label}" has ${fields.length} fields (at most ${NAV.LIMITS.moduleFields})`);
+    const roles = [...new Set((Array.isArray(m.roles) ? m.roles : ["admin", "user"]).filter((r) => NAV.MODULE_ROLES.includes(r)))];
+    if (!roles.includes("admin")) roles.unshift("admin"); // admins always keep access, so they can manage the records
+    const textual = fields.find((f) => ["text", "email", "phone"].includes(f.type));
+    out.push({
+      key, label,
+      singular: String(m.singular || "").trim().slice(0, NAV.LIMITS.moduleLabel) || label,
+      description: String(m.description || "").trim().slice(0, 200),
+      icon: NAV.MODULE_ICONS.includes(m.icon) ? m.icon : NAV.DEFAULT_MODULE_ICON,
+      roles,
+      titleField: fields.some((f) => f.key === m.titleField) ? m.titleField : (textual || fields[0]).key,
+      fields,
+    });
+  }
+  if (out.length > NAV.LIMITS.modules) throw new Error(`At most ${NAV.LIMITS.modules} custom modules`);
+  return out;
+}
+
+// Sidebar order / names / visibility. Items that are not listed keep their default place (so new screens still appear).
+function sanitizeNavItems(list) {
+  const seen = new Set();
+  const out = [];
+  for (const it of list) {
+    if (!isObj(it)) continue;
+    const id = String(it.id || "").trim();
+    if (!NAV.isNavId(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: String(it.label || "").trim().slice(0, NAV.LIMITS.navLabel), visible: it.visible !== false });
+  }
+  return out.slice(0, 80);
+}
+
 // Validate + normalise an incoming settings patch (admin input).
 function sanitizePatch(p = {}) {
   const out = {};
@@ -123,24 +192,9 @@ function sanitizePatch(p = {}) {
   for (const k of ["sources", "products", "lostReasons"]) {
     if (Array.isArray(p[k])) out[k] = [...new Set(p[k].map((x) => String(x || "").trim()).filter(Boolean))];
   }
-  if (Array.isArray(p.customFields)) {
-    const seen = new Set();
-    out.customFields = [];
-    for (const f of p.customFields) {
-      const label = String(f.label || "").trim();
-      if (!label) continue;
-      let key = (slug(f.key || label) || "field").replace(/-/g, "_");
-      while (seen.has(key)) key += "_2";
-      seen.add(key);
-      const type = ["text", "textarea", "number", "currency", "date", "select", "multiselect", "checkbox", "email", "phone", "url"].includes(f.type) ? f.type : "text";
-      out.customFields.push({
-        key, label, type,
-        options: ["select", "multiselect"].includes(type) ? [...new Set((f.options || []).map((o) => String(o).trim()).filter(Boolean))] : [],
-        required: !!f.required, showInList: !!f.showInList, filterable: f.filterable !== false,
-        section: String(f.section || "").trim(), helpText: String(f.helpText || "").trim(),
-      });
-    }
-  }
+  if (Array.isArray(p.customFields)) out.customFields = sanitizeFields(p.customFields);
+  if (Array.isArray(p.modules)) out.modules = sanitizeModules(p.modules);
+  if (isObj(p.navigation) && Array.isArray(p.navigation.items)) out.navigation = { items: sanitizeNavItems(p.navigation.items) };
   if (isObj(p.assignment)) out.assignment = { autoAssign: !!p.assignment.autoAssign, excludedUsers: Array.isArray(p.assignment.excludedUsers) ? p.assignment.excludedUsers.map(String) : [] };
   if (isObj(p.notifications)) out.notifications = p.notifications;
   if (isObj(p.revenue)) out.revenue = { enabled: p.revenue.enabled !== false, defaultInstallments: Math.max(1, Number(p.revenue.defaultInstallments) || 1) };
@@ -158,12 +212,32 @@ function sanitizePatch(p = {}) {
   return out;
 }
 
-// Public (non-secret) view for the front-end bootstrap.
-function publicView(s) {
-  const { ai, ...rest } = s;
-  // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
-  // `workspace` describes the SaaS workspace (plan, enabled features, limits, trial) so the UI can adapt.
-  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining }, timezone: env.timezone, workspace: tenancy.publicWorkspace() };
+// Stages that `nextStages` would remove while leads are still in them: [{ _id: stageKey, n: leadCount }].
+// Every path that saves stages (Settings screen, onboarding, AI assistant, undo) checks this first.
+async function stagesInUse(nextStages) {
+  if (!Array.isArray(nextStages)) return [];
+  const current = await getSettings({ fresh: true });
+  const keep = new Set(nextStages.map((s) => s.key));
+  const removed = current.stages.filter((s) => !keep.has(s.key)).map((s) => s.key);
+  if (!removed.length) return [];
+  const { Lead } = require("../models");
+  return Lead.aggregate([{ $match: { pipeline: { $in: removed } } }, { $group: { _id: "$pipeline", n: { $sum: 1 } } }]);
 }
 
-module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, publicView, slug, env };
+// Public (non-secret) view for the front-end bootstrap.
+function publicView(s) {
+  const { ai, onboarding, ...rest } = s;
+  // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
+  // `workspace` describes the SaaS workspace (plan, enabled features, limits, trial) so the UI can adapt.
+  // `onboarding` only says whether the admin still has to answer the setup questions (the answers stay server-side).
+  // `extensions` = the published AI Studio pages and where they are served from (hidden when the plan has no Studio).
+  const workspace = tenancy.publicWorkspace();
+  const studioOn = !workspace || workspace.features?.studio !== false;
+  const baseUrl = String(process.env.STUDIO_PUBLIC_URL || "").replace(/\/+$/, "");
+  const extensions = studioOn && baseUrl && rest.extensions?.jobId ? { jobId: rest.extensions.jobId, pages: rest.extensions.pages || [], baseUrl } : { jobId: "", pages: [], baseUrl };
+  return { ...rest, extensions, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining },
+    onboarding: { completed: onboarding?.completed !== false, skipped: !!onboarding?.skipped },
+    timezone: env.timezone, workspace };
+}
+
+module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, sanitizeFields, stagesInUse, publicView, slug, env };

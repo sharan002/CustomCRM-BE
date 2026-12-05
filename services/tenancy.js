@@ -155,7 +155,7 @@ function resolve(ps) {
 // Synchronous access for code paths that cannot await (config getters). Before the database is ready: .env only.
 const platform = () => resolved || resolve(P().DEFAULT_PLATFORM_SETTINGS);
 
-const ALL_FEATURES = ["ai", "whatsapp", "metaAds", "hr", "attendance"];
+const ALL_FEATURES = ["ai", "whatsapp", "metaAds", "hr", "attendance", "studio"];
 
 // Access state: active | trial | expired (legacy and free plans never expire).
 function accessOf(doc, plan) {

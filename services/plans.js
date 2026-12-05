@@ -36,6 +36,8 @@ const FEATURE_ROUTES = [
   [/^\/ctwa(\/|$)/, "metaAds"],
   [/^\/hr(\/|$)/, "hr"],
   [/^\/attendance(\/|$)/, "attendance"],
+  [/^\/studio(\/|$)/, "studio"],
+  [/^\/extensions(\/|$)/, "studio"],
 ];
 function featureForPath(path) {
   for (const [re, f] of FEATURE_ROUTES) if (re.test(path)) return f;

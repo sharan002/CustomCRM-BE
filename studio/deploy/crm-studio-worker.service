@@ -1,0 +1,35 @@
+# systemd unit for the AI Studio worker.  Install:
+#   sudo cp crm-studio-worker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now crm-studio-worker
+#   journalctl -u crm-studio-worker -f
+[Unit]
+Description=CRM AI Studio worker (Claude Agent SDK, one sandbox per workspace)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=crmstudio
+Group=crmstudio
+# Code (read-only for this user) and its .env (chmod 600, owned by crmstudio)
+WorkingDirectory=/opt/crm-studio/app
+# the docker CLI keeps its config here (home directories are hidden from this service)
+Environment=DOCKER_CONFIG=/srv/crm-studio/.docker
+Environment=HOME=/srv/crm-studio
+ExecStart=/usr/bin/node worker.mjs
+Restart=always
+RestartSec=5
+# finish the running request on stop (up to the agent time limit)
+KillSignal=SIGTERM
+TimeoutStopSec=1500
+# built pages must be readable by nginx
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/srv/crm-studio
+
+[Install]
+WantedBy=multi-user.target
