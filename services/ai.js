@@ -44,4 +44,5 @@ async function chatJson(messages, opts = {}) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
-module.exports = { chat, chatJson, isConfigured: () => env.hasOpenAI };
+// getClient / model are also used by services/aiCustomize.js (tool calling + JSON schema output).
+module.exports = { chat, chatJson, getClient, model, isConfigured: () => env.hasOpenAI };

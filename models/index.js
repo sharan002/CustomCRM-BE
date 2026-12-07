@@ -8,4 +8,5 @@ module.exports = {
   ...require("./AiSessions"),
   ...require("./TempLead"),
   ...require("./Target"),
+  ...require("./AiCustomize"),
 };

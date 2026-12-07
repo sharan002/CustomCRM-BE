@@ -78,6 +78,7 @@ app.use(require("./routes/leads"));
 app.use(require("./routes/revenue"));
 app.use(require("./routes/reports"));
 app.use(require("./routes/ai"));
+app.use(require("./routes/aiCustomize"));   // onboarding questions + "Customize with AI" (configuration only, admin only)
 app.use(require("./routes/chat"));
 app.use(require("./routes/messaging"));
 app.use(require("./routes/webhooks"));

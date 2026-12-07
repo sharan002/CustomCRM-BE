@@ -193,6 +193,10 @@ function buildDefaultSettings() {
       salesTraining: { enabled: false, time: "15:30", days: [1, 2, 3, 4, 5, 6], topics: [], questionCount: 5, participants: [] },
     },
     revenue: { enabled: true, defaultInstallments: 1 },
+    // Setup questions shown to the admin after sign-up (routes/onboarding.js). Workspaces that existed before this
+    // feature have no `onboarding` value, so the default is "completed" — only new sign-ups get completed:false
+    // (set in services/provision.js).
+    onboarding: { completed: true },
   };
 }
 

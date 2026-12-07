@@ -158,12 +158,27 @@ function sanitizePatch(p = {}) {
   return out;
 }
 
-// Public (non-secret) view for the front-end bootstrap.
-function publicView(s) {
-  const { ai, ...rest } = s;
-  // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
-  // `workspace` describes the SaaS workspace (plan, enabled features, limits, trial) so the UI can adapt.
-  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining }, timezone: env.timezone, workspace: tenancy.publicWorkspace() };
+// Stages that `nextStages` would remove while leads are still in them: [{ _id: stageKey, n: leadCount }].
+// Every path that saves stages (Settings screen, onboarding, AI assistant, undo) checks this first.
+async function stagesInUse(nextStages) {
+  if (!Array.isArray(nextStages)) return [];
+  const current = await getSettings({ fresh: true });
+  const keep = new Set(nextStages.map((s) => s.key));
+  const removed = current.stages.filter((s) => !keep.has(s.key)).map((s) => s.key);
+  if (!removed.length) return [];
+  const { Lead } = require("../models");
+  return Lead.aggregate([{ $match: { pipeline: { $in: removed } } }, { $group: { _id: "$pipeline", n: { $sum: 1 } } }]);
 }
 
-module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, publicView, slug, env };
+// Public (non-secret) view for the front-end bootstrap.
+function publicView(s) {
+  const { ai, onboarding, ...rest } = s;
+  // `timezone` is the server's workspace timezone (TIMEZONE) so the UI formats dates/times the same way the backend counts "today".
+  // `workspace` describes the SaaS workspace (plan, enabled features, limits, trial) so the UI can adapt.
+  // `onboarding` only says whether the admin still has to answer the setup questions (the answers stay server-side).
+  return { ...rest, ai: { autoScore: ai.autoScore !== false, reviewMeeting: ai.reviewMeeting, salesTraining: ai.salesTraining },
+    onboarding: { completed: onboarding?.completed !== false, skipped: !!onboarding?.skipped },
+    timezone: env.timezone, workspace: tenancy.publicWorkspace() };
+}
+
+module.exports = { getSettings, saveSettings, getPrompt, promptCatalog, interpolate, findStage, firstOpenStage, stageKeysOfType, findTemperature, sanitizePatch, stagesInUse, publicView, slug, env };
