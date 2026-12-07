@@ -6,7 +6,7 @@ const bool = (v, d = false) => (v === undefined || v === "" ? d : /^(1|true|yes|
 const list = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
 
 const env = {
-  port: Number(process.env.PORT) || 4000,
+  port: Number(process.env.PORT) || 7001,
   mongoUri: process.env.MONGO_URI || "",
   jwtSecret: process.env.JWT_SECRET || "",
 
