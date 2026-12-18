@@ -55,8 +55,10 @@ router.post("/saas/signup", ready, limit("signup", 10), async (req, res) => {
     res.status(201).json({ success: true, ...body, workspace: { slug: tenant.slug, name: tenant.name } });
   } catch (e) {
     if (e.status) return res.status(e.status).json({ success: false, message: e.message });
+    if (e.code === 11000) return res.status(409).json({ success: false, message: "An account or workspace with those details already exists." });
     console.error("signup failed:", e);
-    res.status(500).json({ success: false, message: "Could not create your workspace. Please try again." });
+    const detail = process.env.NODE_ENV !== "production" && e.message ? ` (${e.message})` : "";
+    res.status(500).json({ success: false, message: `Could not create your workspace. Please try again.${detail}` });
   }
 });
 

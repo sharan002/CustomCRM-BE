@@ -109,7 +109,12 @@ const byDb = new Map();     // dbName -> id
 let plansCache = { at: 0, list: [] };
 async function plans({ fresh = false } = {}) {
   if (!fresh && plansCache.list.length && Date.now() - plansCache.at < TTL) return plansCache.list;
-  plansCache = { at: Date.now(), list: await P().Plan().find({}).sort({ sort: 1, price: 1 }).lean() };
+  let list = await P().Plan().find({}).sort({ sort: 1, price: 1 }).lean();
+  if (!list.length) {
+    await P().ensureDefaults();
+    list = await P().Plan().find({}).sort({ sort: 1, price: 1 }).lean();
+  }
+  plansCache = { at: Date.now(), list };
   return plansCache.list;
 }
 
@@ -146,7 +151,14 @@ function resolve(ps) {
     defaultCountryCode: String(ps.defaultCountryCode || e.DEFAULT_COUNTRY_CODE || "91").replace(/\D/g, ""),
     // the AI key is taken as a set: either everything from the admin panel, or everything from .env
     ai: aiKey ? { apiKey: aiKey, model: ps.ai.model || "", baseUrl: ps.ai.baseUrl || "" } : { apiKey: e.OPENAI_API_KEY || "", model: e.OPENAI_CHAT_MODEL || "", baseUrl: e.OPENAI_BASE_URL || "" },
-    meta: { appId: ps.meta.appId || "", appSecret: tryDecrypt(ps.meta.appSecret), configId: ps.meta.configId || "", adsConfigId: ps.meta.adsConfigId || "", verifyToken: ps.meta.verifyToken || "", graphVersion: ps.meta.graphVersion || "v24.0" },
+    meta: {
+      appId: (ps.meta.appId || e.META_APP_ID || "").trim(),
+      appSecret: tryDecrypt(ps.meta.appSecret) || e.META_APP_SECRET || "",
+      configId: (ps.meta.configId || e.META_CONFIG_ID || e.WHATSAPP_CONFIG_ID || "").trim(),
+      adsConfigId: (ps.meta.adsConfigId || e.META_ADS_CONFIG_ID || "").trim(),
+      verifyToken: ps.meta.verifyToken || e.META_VERIFY_TOKEN || e.WA_VERIFY_TOKEN || "",
+      graphVersion: ps.meta.graphVersion || e.META_GRAPH_VERSION || "v24.0",
+    },
     storage: st.bucket && st.accessKeyId && stSecret
       ? { enabled: st.enabled !== false, bucket: st.enabled !== false ? st.bucket : "", region: st.region || "us-east-1", accessKeyId: st.accessKeyId, secretAccessKey: stSecret }
       : { enabled: /^(1|true|yes|on)$/i.test(e.USE_S3 || "") && !!e.S3_BUCKET, bucket: e.S3_BUCKET || "", region: e.S3_REGION || "us-east-1", accessKeyId: e.AWS_ACCESS_KEY_ID || "", secretAccessKey: e.AWS_SECRET_ACCESS_KEY || "" },

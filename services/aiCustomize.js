@@ -24,7 +24,7 @@ const LIST_KEYS = ["sources", "products", "lostReasons"];
 const LABEL_KEYS = ["lead", "leads", "product", "purchased", "rep"];
 const LABEL_NAMES = { lead: "a lead (singular)", leads: "leads (plural)", product: "product / service", purchased: "won deals", rep: "sales person" };
 const LIST_NAMES = { sources: "Lead source", products: "Product / service", lostReasons: "Lost reason" };
-const LIMITS = { stagesMin: 3, stagesMax: 12, fields: 30, list: 40 };
+const LIMITS = { stagesMin: 3, stagesMax: 20, fields: 30, list: 40 };
 const MAX_TOOL_ROUNDS = 6;
 const CALL_TIMEOUT_MS = 120 * 1000;
 
@@ -37,16 +37,49 @@ const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)
 const fail = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 
+function dedupClipped(arr, maxLen, maxItems) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const val = clip(item, maxLen);
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(val);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function parsePipelineText(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/\s*(?:→|->|=>|\r?\n|,)\s*/)
+    .map((s) => s.replace(/^\s*\d+\s*[.)\-:]\s*/, "").replace(/^[-•*]\s*/, "").trim())
+    .filter(Boolean);
+  return dedupClipped(parts, 40, LIMITS.stagesMax);
+}
+
 // ── Onboarding answers ──────────────────────────────────────────────────────
 function cleanAnswers(a = {}) {
-  const list = (v) => (Array.isArray(v) ? [...new Set(v.map((x) => clip(x, 60)).filter(Boolean))].slice(0, 20) : []);
+  const sources = dedupClipped(a.sources, 60, 20);
+  let pipelineStages = Array.isArray(a.pipelineStages) ? dedupClipped(a.pipelineStages, 40, LIMITS.stagesMax) : [];
+  if (!pipelineStages.length && typeof a.salesProcess === "string" && a.salesProcess.trim()) {
+    const parsed = parsePipelineText(a.salesProcess);
+    if (parsed.length >= LIMITS.stagesMin) pipelineStages = parsed;
+  }
+  const salesProcess = clip(a.salesProcess, 600) || (pipelineStages.length ? clip(pipelineStages.join(" → "), 600) : "");
   return {
     industry: TEMPLATES[a.industry] ? a.industry : "other",
-    industryOther: clip(a.industryOther, 120),
+    industryOther: clip(a.industryOther, 600),
     businessType: BUSINESS_TYPES.includes(a.businessType) ? a.businessType : "b2c",
     offering: clip(a.offering, 600),
-    sources: list(a.sources),
-    salesProcess: clip(a.salesProcess, 600),
+    sources,
+    pipelineStages,
+    salesProcess,
     mustCapture: clip(a.mustCapture, 600),
     teamSize: TEAM_SIZES.includes(a.teamSize) ? a.teamSize : "2-5",
     currency: CURRENCIES[a.currency] ? a.currency : "",
@@ -307,14 +340,131 @@ const PROPOSE_TOOL = { type: "function", function: {
     } },
 } };
 
+const OPEN_STAGE_COLORS = ["#3b82f6", "#06b6d4", "#8b5cf6", "#f59e0b", "#f97316", "#ec4899", "#14b8a6", "#6366f1"];
+const TYPE_COLORS = { won: "#10b981", lost: "#ef4444", junk: "#94a3b8" };
+
+function classifyStageLabel(label) {
+  const s = String(label || "").trim();
+  if (/\b(junk|irrelevant|spam|invalid|duplicate|wrong number|fake)\b/i.test(s)) return "junk";
+  if (/\b(lost|not interested|rejected|dropped|cancelled|declined|unqualified|closed lost|looking for job)\b/i.test(s)) return "lost";
+  if (/\b(won|enrolled|admitted|converted|closed won|purchase|purchased|ordered|delivered|issued|signed|po received|treatment started)\b/i.test(s) || /^(booked|started)$/i.test(s)) return "won";
+  return "open";
+}
+
+function enforceStageTypeInvariants(stages) {
+  if (stages.length < LIMITS.stagesMin) return stages;
+  const counts = () => {
+    const c = { open: 0, won: 0, lost: 0, junk: 0 };
+    for (const s of stages) c[s.type] = (c[s.type] || 0) + 1;
+    return c;
+  };
+  const setStageType = (idx, type) => {
+    const s = stages[idx];
+    s.type = type;
+    s.color = type === "open" ? OPEN_STAGE_COLORS[idx % OPEN_STAGE_COLORS.length] : TYPE_COLORS[type];
+    s.metaEvent = type === "won" ? (s.metaEvent || "Purchase") : (s.metaEvent === "Purchase" ? "" : (s.metaEvent || ""));
+  };
+
+  // 1. Ensure at least one open stage
+  let c = counts();
+  if (c.open === 0) {
+    let idx = stages.findIndex((s) => s.type === "junk" && c.junk > 1);
+    if (idx === -1) idx = stages.findIndex((s) => s.type === "lost" && c.lost > 1);
+    if (idx === -1) idx = stages.findIndex((s) => s.type === "won" && c.won > 1);
+    if (idx === -1) idx = 0;
+    setStageType(idx, "open");
+  }
+
+  // 2. Ensure at least one won stage distinct from the sole open stage
+  c = counts();
+  if (c.won === 0) {
+    const soleOpenIdx = c.open === 1 ? stages.findIndex((s) => s.type === "open") : -1;
+    let idx = -1;
+    for (let i = stages.length - 1; i >= 0; i--) {
+      if (i !== soleOpenIdx && stages[i].type === "open") { idx = i; break; }
+    }
+    if (idx === -1) {
+      for (let i = stages.length - 1; i >= 0; i--) {
+        if (i !== soleOpenIdx && stages[i].type === "junk" && c.junk > 1) { idx = i; break; }
+      }
+    }
+    if (idx === -1) {
+      for (let i = stages.length - 1; i >= 0; i--) {
+        if (i !== soleOpenIdx && stages[i].type === "lost" && c.lost > 1) { idx = i; break; }
+      }
+    }
+    if (idx === -1) {
+      for (let i = stages.length - 1; i >= 0; i--) {
+        if (i !== soleOpenIdx && stages[i].type === "junk") { idx = i; break; }
+      }
+    }
+    if (idx === -1) {
+      for (let i = stages.length - 1; i >= 0; i--) {
+        if (i !== soleOpenIdx) { idx = i; break; }
+      }
+    }
+    if (idx !== -1) setStageType(idx, "won");
+  }
+
+  // 3. Ensure at least one lost stage without exceeding LIMITS.stagesMax
+  c = counts();
+  if (c.lost === 0) {
+    if (stages.length < LIMITS.stagesMax) {
+      stages.push({ key: "", label: "Lost", type: "lost", color: TYPE_COLORS.lost, metaEvent: "", notify: false });
+    } else {
+      const soleOpenIdx = c.open === 1 ? stages.findIndex((s) => s.type === "open") : -1;
+      const soleWonIdx = c.won === 1 ? stages.findIndex((s) => s.type === "won") : -1;
+      let idx = -1;
+      for (let i = stages.length - 1; i >= 0; i--) {
+        if (i !== soleOpenIdx && i !== soleWonIdx && stages[i].type === "junk") { idx = i; break; }
+      }
+      if (idx === -1) {
+        for (let i = stages.length - 1; i >= 0; i--) {
+          if (i !== soleOpenIdx && i !== soleWonIdx) { idx = i; break; }
+        }
+      }
+      if (idx !== -1) setStageType(idx, "lost");
+    }
+  }
+
+  return stages;
+}
+
+function stagesFromLabels(labels, referenceStages = []) {
+  const cleaned = dedupClipped(labels, 40, LIMITS.stagesMax);
+  const refByLabel = new Map(
+    (Array.isArray(referenceStages) ? referenceStages : [])
+      .filter((s) => s && s.label)
+      .map((s) => [String(s.label).trim().toLowerCase(), s])
+  );
+
+  const stages = cleaned.map((label, idx) => {
+    const ref = refByLabel.get(label.toLowerCase());
+    const type = classifyStageLabel(label);
+    const color = type === "open"
+      ? (ref?.type === "open" && ref.color ? ref.color : OPEN_STAGE_COLORS[idx % OPEN_STAGE_COLORS.length])
+      : TYPE_COLORS[type];
+    return {
+      key: ref?.key || "",
+      label,
+      type,
+      color,
+      metaEvent: type === "won" ? (ref?.metaEvent || "Purchase") : (ref?.metaEvent || ""),
+      notify: !!ref?.notify,
+    };
+  });
+
+  return enforceStageTypeInvariants(stages);
+}
+
 // ── Onboarding: answers → template → AI tailoring → proposal ───────────────
 const BLUEPRINT_SYSTEM = `You design the setup of a sales CRM for a new customer. You get the customer's answers to the setup questions and a starting point built from a template for their industry. Return the complete setup as JSON with these parts:
 - summary: 2-3 plain sentences for the customer saying what you set up and why. No markdown.
 - industry: a short description of their business, e.g. "home nursing & elderly care".
 - labels: lead / leads / product / purchased / rep = what this business calls an enquiry, the plural, what it sells, a won deal, and a salesperson. Short words.
-- stages: 5-9 pipeline stages in order, following the sales steps the customer described. Types: "open" (still being worked), "won" (exactly one), "lost" (one), "junk" (one, for spam and wrong numbers). Colours as #rrggbb. Keep the key from the starting point for a stage you keep or rename; use "" for a new stage.
+- stages: 6-14 pipeline stages (or the exact ordered pipeline stages provided by the customer) following the sales steps the customer described. If the customer provided pipelineStages, preserve every stage label in their exact order and assign appropriate types and colours. Types: "open" (still being worked), "won" (at least one), "lost" (at least one), "junk" (for spam and irrelevant leads). Colours as #rrggbb. Keep the key from the starting point for a stage you keep or rename; use "" for a new stage.
 - customFields: 4-12 fields a salesperson really fills in for this business, covering what the customer said they must capture. Types: text, textarea, number, currency, date, select, multiselect, checkbox, email, phone, url. select and multiselect need at least 2 options. Set showInList for the 2-3 most important fields. Use section to group related fields. Never ask for passwords, card or bank details, or government ID numbers. Name and phone number already exist on every record, so do not add them.
-- sources: where their leads come from, starting from the customer's answer.
+- sources: lead acquisition channels; if the customer provided leadSources, preserve their exact list of sources.
 - products: what they sell, as short items (may be empty).
 - lostReasons: 4-7 realistic reasons a deal is lost in this business.
 Write in the language of the customer's answers.`;
@@ -326,7 +476,8 @@ function readableAnswers(a) {
     sellsTo: { b2c: "consumers", b2b: "businesses", both: "consumers and businesses" }[a.businessType],
     whatTheySell: a.offering || "not specified",
     leadSources: a.sources.length ? a.sources : "not specified",
-    salesSteps: a.salesProcess || "not specified",
+    ...(a.pipelineStages?.length ? { pipelineStages: a.pipelineStages } : {}),
+    salesSteps: a.pipelineStages?.length ? a.pipelineStages.join(" → ") : (a.salesProcess || "not specified"),
     mustCaptureForEachLead: a.mustCapture || "not specified",
     teamSize: a.teamSize,
   };
@@ -338,9 +489,34 @@ function baseline(a, cur) {
   const raw = { ...t, industry: t.brand?.industry || "" };
   if (a.industry === "other" && a.industryOther) raw.industry = a.industryOther;
   if (a.sources.length) raw.sources = a.sources;
+  if (a.pipelineStages?.length >= LIMITS.stagesMin) {
+    raw.stages = stagesFromLabels(a.pipelineStages, t.stages || cur.stages);
+  }
   return buildPatch(raw, cur, { brand: currencyBrand(a) });
 }
 const currencyBrand = (a) => (a.currency ? { currency: a.currency, currencySymbol: CURRENCIES[a.currency] } : {});
+
+function mergeUserStages(userLabels, aiStages, fallbackRefStages) {
+  const fallback = stagesFromLabels(userLabels, fallbackRefStages);
+  const aiByLabel = new Map(
+    (Array.isArray(aiStages) ? aiStages : [])
+      .filter((s) => isObj(s) && s.label)
+      .map((s) => [String(s.label).trim().toLowerCase(), s])
+  );
+  const merged = fallback.map((fbStage) => {
+    const aiStage = aiByLabel.get(fbStage.label.toLowerCase());
+    if (!aiStage) return fbStage;
+    const type = STAGE_TYPES.includes(aiStage.type) ? aiStage.type : fbStage.type;
+    const color = /^#[0-9a-f]{3,8}$/i.test(aiStage.color || "") ? aiStage.color : fbStage.color;
+    return {
+      ...fbStage,
+      key: fbStage.key || clip(aiStage.key, 60),
+      type,
+      color,
+    };
+  });
+  return enforceStageTypeInvariants(merged);
+}
 
 async function generateBlueprint(a, cur, start) {
   const messages = [
@@ -360,6 +536,10 @@ async function generateBlueprint(a, cur, start) {
       messages.push({ role: "assistant", content: m.content || "" }, { role: "user", content: "That was not valid JSON. Return only the JSON object." });
       continue;
     }
+    if (a.sources.length) raw.sources = a.sources;
+    if (a.pipelineStages?.length >= LIMITS.stagesMin) {
+      raw.stages = mergeUserStages(a.pipelineStages, raw.stages, start.stages || cur.stages);
+    }
     const { patch, problems } = buildPatch(raw, cur, { brand: currencyBrand(a) });
     if (patch && !problems.length) return { patch, summary: clip(raw.summary, 1000) };
     messages.push({ role: "assistant", content: m.content }, { role: "user", content: `Fix these problems and return the complete JSON again:\n- ${(problems.length ? problems : ["invalid setup"]).join("\n- ")}` });
@@ -370,9 +550,14 @@ async function generateBlueprint(a, cur, start) {
 async function previewOnboarding(rawAnswers, user) {
   const { AiProposal } = require("../models");
   const a = cleanAnswers(rawAnswers);
+  if (a.pipelineStages.length > 0 && a.pipelineStages.length < LIMITS.stagesMin) {
+    throw fail(400, `The pipeline must have ${LIMITS.stagesMin}–${LIMITS.stagesMax} stages (it has ${a.pipelineStages.length}).`);
+  }
   const cur = await S.getSettings({ fresh: true });
   const base = baseline(a, cur);
-  if (!base.patch) throw fail(500, `Template error: ${base.problems.join("; ")}`);
+  if (!base.patch || base.problems.length) {
+    throw fail(400, base.problems.join("; ") || "Invalid onboarding setup.");
+  }
 
   let patch = base.patch, summary = "", source = "template", notice = "";
   if (ai.isConfigured()) {
@@ -597,5 +782,6 @@ module.exports = {
   questionnaire, cleanAnswers, previewOnboarding, applyOnboarding, skipOnboarding,
   runAssistant, applyProposal, discardProposal, history, undoLast,
   // exported for tests / other callers
+  LIMITS, stagesFromLabels, parsePipelineText,
   buildPatch, describeChanges, problemsOf, editableView, baseline, BLUEPRINT_SCHEMA, PROPOSE_TOOL,
 };

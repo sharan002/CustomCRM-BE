@@ -1,6 +1,7 @@
 // Central place that reads process.env. Every other module imports from here
 // so the full list of supported variables lives in one file (and .env.example).
-require("dotenv").config();
+const path = require("path");
+require("dotenv").config({ path: path.resolve(__dirname, "../.env") });
 
 const bool = (v, d = false) => (v === undefined || v === "" ? d : /^(1|true|yes|on)$/i.test(String(v)));
 const list = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -45,6 +46,8 @@ const getters = {
       wabaId: (e.WABA_ID || "").trim(),
       phoneNumberId: (e.WA_PHONE_NUMBER_ID || "").trim(),
       verifyToken: e.WA_VERIFY_TOKEN || "",
+      appId: (e.META_APP_ID || "").trim(),
+      configId: (e.META_CONFIG_ID || e.WHATSAPP_CONFIG_ID || "").trim(),
       appSecret: e.META_APP_SECRET || "",
       graphVersion: require("../services/tenancy").platform().meta.graphVersion || process.env.META_GRAPH_VERSION || "v24.0",
     };

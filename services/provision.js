@@ -15,13 +15,14 @@ function validate(b = {}) {
   const email = String(b.email || "").trim().toLowerCase();
   const password = String(b.password || "");
   const phone = require("./phone").normalizePhone(b.phone);
+  const website = String(b.companyWebsite || "").trim().slice(0, 200);
   if (company.length < 2 || company.length > 80 || /[\r\n\0<>]/.test(company)) return { error: "Enter your company name (2–80 characters)." };
   if (name.length < 2 || name.length > 60 || /[\r\n\0<>]/.test(name)) return { error: "Enter your name (2–60 characters)." };
   if (!EMAIL.test(email) || email.length > 120) return { error: "Enter a valid email address." };
   if (b.phone && !/^\d{8,15}$/.test(phone)) return { error: "Enter a valid phone number with country code, or leave it empty." };
   const weak = passwords.strengthError(password, { email });
   if (weak) return { error: weak };
-  return { company, name, email, password, phone };
+  return { company, name, email, password, phone, website };
 }
 
 // CRM usernames allow letters, numbers, space . _ -  (3–40 chars).
@@ -69,7 +70,7 @@ async function createWorkspace(input, { planKey, trialDays, source = "signup", i
       const { buildDefaultSettings } = require("../config/defaults");
       const S = require("./settings");
       const defaults = buildDefaultSettings();
-      await Settings.create({ key: "workspace", value: { ...defaults, brand: { ...defaults.brand, name: v.company }, onboarding: { completed: false } }, updatedBy: "system" });
+      await Settings.create({ key: "workspace", value: { ...defaults, brand: { ...defaults.brand, name: v.company, website: v.website }, onboarding: { completed: false } }, updatedBy: "system" });
       await S.getSettings({ fresh: true });
       // the workspace's own webhook verification code (used with the shared webhook address on the platform domain)
       await require("./connectors").saveValues({ WA_VERIFY_TOKEN: require("./secretBox").randomToken(18) }, { by: "system" });

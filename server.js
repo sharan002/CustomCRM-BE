@@ -84,6 +84,7 @@ app.use(require("./routes/messaging"));
 app.use(require("./routes/webhooks"));
 app.use(require("./routes/whatsappConnect")); // one-click WhatsApp (Meta Embedded Signup)
 app.use(require("./routes/metaConnect"));     // one-click Meta Ads / Lead Ads / Pixel (Facebook Login)
+app.use(require("./routes/metaEmbeddedSignup")); // general Meta Embedded Signup (Business Account / WABA / Pages)
 
 // Connected apps (credentials come from .env only)
 app.use("/whatsapp/templates", auth, require("./routes/whatsappTemplates"));
