@@ -19,15 +19,63 @@ router.post("/dashboard", auth, async (req, res) => {
     const today = dateString();
     const { start: todayStart, end: todayEnd } = dayBounds(today);
     const monthStart = dayBounds(today.slice(0, 8) + "01").start;
-    const open = S.stageKeysOfType(s, "open"), won = S.stageKeysOfType(s, "won");
+    const open = S.stageKeysOfType(s, "open"), won = S.stageKeysOfType(s, "won"), lost = S.stageKeysOfType(s, "lost");
 
-    const [agg] = await Lead.aggregate([{ $match: scope }, { $facet: {
+    const { range = "all", startDate = "", endDate = "", counselor = "", tab = "all" } = req.body || {};
+    const filter = { ...scope };
+    if (req.user.role === "admin" && counselor) filter.assignedTo = counselor;
+
+    const ymdOk = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || "");
+    if (range === "custom" && (ymdOk(startDate) || ymdOk(endDate))) {
+      filter.createdAt = {};
+      if (ymdOk(startDate)) filter.createdAt.$gte = dayBounds(startDate).start;
+      if (ymdOk(endDate)) filter.createdAt.$lte = dayBounds(endDate).end;
+    } else if (range === "today") {
+      filter.createdAt = { $gte: todayStart, $lte: todayEnd };
+    } else if (range === "yesterday") {
+      const y = addDays(today, -1);
+      filter.createdAt = { $gte: dayBounds(y).start, $lte: dayBounds(y).end };
+    } else if (range === "this_week") {
+      const dow = new Date(`${today}T12:00:00Z`).getUTCDay();
+      filter.createdAt = { $gte: dayBounds(addDays(today, -dow)).start, $lte: todayEnd };
+    } else if (range === "last_week") {
+      const dow = new Date(`${today}T12:00:00Z`).getUTCDay();
+      const lastSat = addDays(today, -(dow + 1));
+      const lastSun = addDays(lastSat, -6);
+      filter.createdAt = { $gte: dayBounds(lastSun).start, $lte: dayBounds(lastSat).end };
+    } else if (range === "7d") {
+      filter.createdAt = { $gte: dayBounds(addDays(today, -6)).start, $lte: todayEnd };
+    } else if (range === "28d") {
+      filter.createdAt = { $gte: dayBounds(addDays(today, -27)).start, $lte: todayEnd };
+    } else if (range === "30d") {
+      filter.createdAt = { $gte: dayBounds(addDays(today, -29)).start, $lte: todayEnd };
+    } else if (range === "month") {
+      filter.createdAt = { $gte: monthStart, $lte: todayEnd };
+    } else if (range === "last_month") {
+      const [yy, mm] = today.split("-").map(Number);
+      const prevEnd = new Date(Date.UTC(yy, mm - 1, 0));
+      const prevStart = new Date(Date.UTC(prevEnd.getUTCFullYear(), prevEnd.getUTCMonth(), 1));
+      const fmt = (d) => d.toISOString().slice(0, 10);
+      filter.createdAt = { $gte: dayBounds(fmt(prevStart)).start, $lte: dayBounds(fmt(prevEnd)).end };
+    }
+
+    if (tab === "reminders") filter.reminder = { $ne: null };
+    else if (tab === "unassigned") filter.$or = [{ assignedTo: "" }, { assignedTo: null }];
+    else if (tab === "noRemarks") filter.remarks = { $size: 0 };
+    else if (tab === "won") filter.pipeline = { $in: won };
+    else if (tab === "lost") filter.pipeline = { $in: lost };
+
+    const [agg] = await Lead.aggregate([{ $match: filter }, { $facet: {
       total: [{ $count: "n" }],
       today: [{ $match: { createdAt: { $gte: todayStart, $lte: todayEnd } } }, { $count: "n" }],
       month: [{ $match: { createdAt: { $gte: monthStart } } }, { $count: "n" }],
       byStage: [{ $group: { _id: "$pipeline", n: { $sum: 1 } } }],
       byTemperature: [{ $match: { pipeline: { $in: open } } }, { $group: { _id: "$temperature", n: { $sum: 1 } } }],
       bySource: [{ $group: { _id: "$source", n: { $sum: 1 }, won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } } } }, { $sort: { n: -1 } }, { $limit: 10 }],
+      byProduct: [{ $match: { product: { $nin: ["", null] } } }, { $group: { _id: "$product", n: { $sum: 1 }, won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } } } }, { $sort: { n: -1 } }, { $limit: 5 }],
+      matrix: [{ $group: { _id: { stage: "$pipeline", temp: { $ifNull: ["$temperature", ""] } }, n: { $sum: 1 }, noRemarks: { $sum: { $cond: [{ $eq: [{ $size: { $ifNull: ["$remarks", []] } }, 0] }, 1, 0] } } } }],
+      responded: [{ $match: { "remarks.0": { $exists: true } } }, { $count: "n" }],
+      qualified: [{ $match: { pipeline: { $in: won } } }, { $count: "n" }],
       wonMonth: [{ $match: { pipeline: { $in: won }, wonAt: { $gte: monthStart } } }, { $group: { _id: null, n: { $sum: 1 }, value: { $sum: "$deal.value" } } }],
       unassigned: [{ $match: { $or: [{ assignedTo: "" }, { assignedTo: null }] } }, { $count: "n" }],
       noRemarks: [{ $match: { pipeline: { $in: open }, remarks: { $size: 0 } } }, { $count: "n" }],
@@ -36,14 +84,16 @@ router.post("/dashboard", auth, async (req, res) => {
       trend: [{ $match: { createdAt: { $gte: dayBounds(addDays(today, -13)).start } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: env.timezone } }, n: { $sum: 1 } } }],
     } }]);
 
-    const reminders = await Lead.find({ ...scope, pipeline: { $in: open }, reminder: { $ne: null, $lte: todayEnd } })
+    const reminders = await Lead.find({ ...filter, pipeline: { $in: open }, reminder: { $ne: null, $lte: todayEnd } })
       .sort({ reminder: 1 }).limit(15).select("name phone pipeline reminder reminderNote assignedTo product temperature").lean();
-    const recent = await Lead.find(scope).sort({ createdAt: -1 }).limit(8).select("name phone pipeline source product assignedTo createdAt temperature").lean();
+    const recent = await Lead.find(filter).sort({ createdAt: -1 }).limit(8).select("name phone pipeline source product assignedTo createdAt temperature").lean();
 
     let team = [];
+    let counselors = [];
     if (req.user.role === "admin") {
       const reps = await User.find({ role: "user", active: { $ne: false } }).select("username").lean();
-      const rows = await Lead.aggregate([{ $match: { assignedTo: { $in: reps.map((r) => r.username) } } }, { $group: {
+      counselors = reps.map((r) => r.username);
+      const rows = await Lead.aggregate([{ $match: { assignedTo: { $in: counselors } } }, { $group: {
         _id: "$assignedTo", leads: { $sum: 1 },
         open: { $sum: { $cond: [{ $in: ["$pipeline", open] }, 1, 0] } },
         won: { $sum: { $cond: [{ $in: ["$pipeline", won] }, 1, 0] } },
@@ -59,9 +109,13 @@ router.post("/dashboard", auth, async (req, res) => {
     res.json({ success: true,
       totals: { leads: agg.total[0]?.n || 0, today: agg.today[0]?.n || 0, thisMonth: agg.month[0]?.n || 0, unassigned: agg.unassigned[0]?.n || 0,
         noRemarks: agg.noRemarks[0]?.n || 0, overdue: agg.overdue[0]?.n || 0, dueToday: agg.dueToday[0]?.n || 0,
+        responded: agg.responded[0]?.n || 0, qualified: agg.qualified[0]?.n || 0,
         wonThisMonth: agg.wonMonth[0]?.n || 0, revenueThisMonth: agg.wonMonth[0]?.value || 0 },
       byStage: toMap(agg.byStage), byTemperature: toMap(agg.byTemperature),
       bySource: agg.bySource.map((x) => ({ source: x._id || "Unknown", leads: x.n, won: x.won, conversion: pct(x.won, x.n) })),
+      byProduct: agg.byProduct.map((x) => ({ product: x._id || "General", leads: x.n, won: x.won })),
+      matrix: agg.matrix,
+      counselors,
       trend: Array.from({ length: 14 }, (_, i) => { const d = addDays(today, i - 13); return { date: d, leads: toMap(agg.trend)[d] || 0 }; }),
       reminders, recent, team });
   } catch (e) { console.error(e); res.status(500).json({ success: false, message: e.message }); }
@@ -109,6 +163,78 @@ router.get("/reports/daily", auth, async (req, res) => {
     const rows = await dailyRows(req, date);
     const totals = rows.reduce((t, r) => { for (const k of ["newLeads", "remarks", "stageChanges", "messages", "remindersSet", "openLeads", "noRemarks", "overdue", "stale"]) t[k] = (t[k] || 0) + r[k]; return t; }, {});
     res.json({ success: true, date, rows, totals });
+  } catch (e) { console.error(e); res.status(500).json({ success: false, message: e.message }); }
+});
+
+router.get("/reports/monthly", auth, async (req, res) => {
+  try {
+    const nowStr = dateString();
+    const month = /^\d{4}-\d{2}$/.test(req.query.month || "") ? req.query.month : nowStr.slice(0, 7);
+    const [yy, mm] = month.split("-").map(Number);
+    const lastDay = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+    const mStart = dayBounds(`${month}-01`).start;
+    const mEnd = dayBounds(`${month}-${String(lastDay).padStart(2, "0")}`).end;
+
+    const s = await S.getSettings();
+    const won = S.stageKeysOfType(s, "won");
+    const reps = await User.find({ role: "user", active: { $ne: false }, ...(req.user.role === "admin" ? {} : { username: req.user.username }) }).select("username").lean();
+    const names = reps.map((r) => r.username);
+
+    const [newLeadsAgg, remarksAgg, billedAgg, paidAgg, targets, wonBySource, wonByProduct, wonCount] = await Promise.all([
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, createdAt: { $gte: mStart, $lte: mEnd } } }, { $group: { _id: "$assignedTo", n: { $sum: 1 } } }]),
+      Activity.aggregate([{ $match: { user: { $in: names }, type: "remark", at: { $gte: mStart, $lte: mEnd } } }, { $group: { _id: "$user", n: { $sum: 1 } } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, "deal.value": { $gt: 0 }, wonAt: { $gte: mStart, $lte: mEnd } } }, { $group: { _id: "$assignedTo", billed: { $sum: "$deal.value" }, deals: { $sum: 1 } } }]),
+      Lead.aggregate([
+        { $match: { assignedTo: { $in: names }, "deal.installments.status": "Paid" } },
+        { $unwind: "$deal.installments" },
+        { $match: { "deal.installments.status": "Paid", "deal.installments.paidAt": { $gte: mStart, $lte: mEnd } } },
+        { $group: { _id: "$assignedTo", paid: { $sum: "$deal.installments.amount" } } },
+      ]),
+      Target.find({ month, user: { $in: names } }).lean(),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, pipeline: { $in: won }, wonAt: { $gte: mStart, $lte: mEnd } } }, { $group: { _id: { $ifNull: ["$source", "Unknown"] }, n: { $sum: 1 } } }, { $sort: { n: -1 } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, pipeline: { $in: won }, wonAt: { $gte: mStart, $lte: mEnd } } }, { $group: { _id: { $ifNull: ["$product", "General"] }, n: { $sum: 1 } } }, { $sort: { n: -1 } }]),
+      Lead.aggregate([
+        { $match: { assignedTo: { $in: names }, pipeline: { $in: won }, wonAt: { $gte: mStart, $lte: mEnd } } },
+        { $group: { _id: { $cond: [{ $gt: [{ $size: { $ifNull: ["$remarks", []] } }, 0] }, "Responded", "Qualified"] }, n: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const nm = toMap(newLeadsAgg);
+    const rm = toMap(remarksAgg);
+    const bm = Object.fromEntries(billedAgg.map((x) => [x._id, x]));
+    const pm = toMap(paidAgg, (x) => x.paid);
+    const tm = Object.fromEntries(targets.map((t) => [t.user, t]));
+
+    const rows = names.map((u) => ({
+      rep: u,
+      newLeads: nm[u] || 0,
+      remarks: rm[u] || 0,
+      billed: Math.round((bm[u]?.billed || 0) * 100) / 100,
+      deals: bm[u]?.deals || 0,
+      paid: Math.round((pm[u] || 0) * 100) / 100,
+      target: tm[u] || null,
+    }));
+
+    const totals = rows.reduce(
+      (acc, r) => ({
+        reps: acc.reps + 1,
+        newLeads: acc.newLeads + r.newLeads,
+        remarks: acc.remarks + r.remarks,
+        billed: Math.round((acc.billed + r.billed) * 100) / 100,
+        paid: Math.round((acc.paid + r.paid) * 100) / 100,
+      }),
+      { reps: 0, newLeads: 0, remarks: 0, billed: 0, paid: 0 }
+    );
+
+    res.json({
+      success: true,
+      month,
+      totals,
+      rows,
+      enrolledBySource: wonBySource.map((x) => ({ label: x._id || "Unknown", value: x.n })),
+      enrolledByProduct: wonByProduct.map((x) => ({ label: x._id || "General", value: x.n })),
+      enrolledQualifiedVsResponded: wonCount.map((x) => ({ label: x._id, value: x.n })),
+    });
   } catch (e) { console.error(e); res.status(500).json({ success: false, message: e.message }); }
 });
 
@@ -207,6 +333,130 @@ router.post("/statistics/ask", auth, async (req, res) => {
     ], { maxTokens: 600 });
     res.json({ success: true, answer });
   } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); }
+});
+
+// ── AI Weekly / Monthly Period Report (Masterbot style) ─────────────────────
+router.post("/reports/ai-period", auth, async (req, res) => {
+  try {
+    const mode = req.body.mode === "monthly" ? "monthly" : "weekly";
+    const today = dateString();
+    const daysSpan = mode === "monthly" ? 29 : 6;
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(req.body.to || "") ? req.body.to : today;
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(req.body.from || "") ? req.body.from : addDays(to, -daysSpan);
+    const prevTo = addDays(from, -1);
+    const prevFrom = addDays(prevTo, -daysSpan);
+
+    const { start } = dayBounds(from);
+    const { end } = dayBounds(to);
+    const { start: pStart } = dayBounds(prevFrom);
+    const { end: pEnd } = dayBounds(prevTo);
+
+    const s = await S.getSettings();
+    const won = S.stageKeysOfType(s, "won");
+    const open = S.stageKeysOfType(s, "open");
+    const hotKey = s.temperatures?.[0]?.key || "hot";
+
+    const reps = await User.find({
+      role: "user",
+      active: { $ne: false },
+      ...(req.user.role === "admin" ? {} : { username: req.user.username }),
+    }).select("username").lean();
+    const names = reps.map((r) => r.username);
+
+    const [createdLeads, wonLeads, billedCur, billedPrev, paidCur, paidPrev, hotLeads, upcomingInst] = await Promise.all([
+      Lead.find({ assignedTo: { $in: names }, createdAt: { $gte: start, $lte: end } }).select("assignedTo name product pipeline remarks temperature").lean(),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, pipeline: { $in: won }, wonAt: { $gte: start, $lte: end } } }, { $group: { _id: "$assignedTo", n: { $sum: 1 } } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, "deal.value": { $gt: 0 }, wonAt: { $gte: start, $lte: end } } }, { $group: { _id: "$assignedTo", v: { $sum: "$deal.value" } } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, "deal.value": { $gt: 0 }, wonAt: { $gte: pStart, $lte: pEnd } } }, { $group: { _id: "$assignedTo", v: { $sum: "$deal.value" } } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, "deal.installments.status": "Paid" } }, { $unwind: "$deal.installments" }, { $match: { "deal.installments.status": "Paid", "deal.installments.paidAt": { $gte: start, $lte: end } } }, { $group: { _id: "$assignedTo", v: { $sum: "$deal.installments.amount" } } }]),
+      Lead.aggregate([{ $match: { assignedTo: { $in: names }, "deal.installments.status": "Paid" } }, { $unwind: "$deal.installments" }, { $match: { "deal.installments.status": "Paid", "deal.installments.paidAt": { $gte: pStart, $lte: pEnd } } }, { $group: { _id: "$assignedTo", v: { $sum: "$deal.installments.amount" } } }]),
+      Lead.find({ assignedTo: { $in: names }, pipeline: { $in: open }, temperature: hotKey }).select("assignedTo name product pipeline remarks").limit(200).lean(),
+      Lead.find({ assignedTo: { $in: names }, "deal.installments.status": "Pending" }).select("assignedTo name product deal.installments").limit(200).lean(),
+    ]);
+
+    const wonMap = toMap(wonLeads);
+    const bcMap = toMap(billedCur, (x) => x.v);
+    const bpMap = toMap(billedPrev, (x) => x.v);
+    const pcMap = toMap(paidCur, (x) => x.v);
+    const ppMap = toMap(paidPrev, (x) => x.v);
+
+    const reports = await Promise.all(names.map(async (rep) => {
+      const mine = createdLeads.filter((l) => l.assignedTo === rep);
+      const newLeads = mine.length;
+      const noContactCount = mine.filter((l) => !l.remarks || l.remarks.length === 0).length;
+      const notContactedPct = newLeads ? Math.round((noContactCount / newLeads) * 100) : 0;
+      const enrolled = wonMap[rep] || 0;
+      const curB = bcMap[rep] || 0;
+      const prevB = bpMap[rep] || 0;
+      const curP = pcMap[rep] || 0;
+      const prevP = ppMap[rep] || 0;
+
+      const hotNotEnrolled = hotLeads.filter((l) => l.assignedTo === rep).slice(0, 6).map((l) => ({
+        userName: l.name || "Unknown",
+        course: l.product || "—",
+        status: S.findStage(s, l.pipeline)?.label || l.pipeline,
+        lastRemark: l.remarks?.[l.remarks.length - 1]?.remark || "No remarks yet",
+      }));
+
+      const respondedAfterFollowUp = mine.filter((l) => (l.remarks?.length || 0) >= 2).slice(0, 6).map((l) => ({
+        userName: l.name || "Unknown",
+        course: l.product || "—",
+        status: S.findStage(s, l.pipeline)?.label || l.pipeline,
+      }));
+
+      const instList = [];
+      for (const l of upcomingInst.filter((x) => x.assignedTo === rep)) {
+        for (const inst of l.deal?.installments || []) {
+          if (inst.status === "Pending" && inst.dueDate) {
+            instList.push({ userName: l.name || "Unknown", course: l.product || "—", amount: inst.amount || 0, dueDate: inst.dueDate });
+          }
+        }
+      }
+      instList.sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
+      const upcomingPayments = { totalAmount: instList.reduce((sum, x) => sum + x.amount, 0), count: instList.length };
+
+      let aiSummary = `${rep} handled ${newLeads} new ${s.labels.leads.toLowerCase()} with ${enrolled} ${s.labels.purchased.toLowerCase()} (${notContactedPct}% uncontacted).`;
+      let likelyToConfirm = hotNotEnrolled.length ? `${hotNotEnrolled.length} hot lead(s) in pipeline ready for follow-up.` : "No hot leads pending confirmation.";
+
+      if (req.body.generateAi) {
+        try {
+          const text = await ai.chat([
+            { role: "system", content: "Summarize this sales rep's period performance in 2 concise sentences, then on a new line write 'Likely to confirm:' followed by 1 sentence." },
+            { role: "user", content: JSON.stringify({ rep, from, to, newLeads, enrolled, noContactCount, curB, curP, hotCount: hotNotEnrolled.length, upcomingCount: instList.length }) },
+          ], { maxTokens: 180 });
+          const parts = text.split(/Likely to confirm:/i);
+          aiSummary = parts[0]?.trim() || aiSummary;
+          if (parts[1]?.trim()) likelyToConfirm = parts[1].trim();
+        } catch {}
+      }
+
+      return {
+        _id: `${rep}-${from}-${to}`,
+        counsellor: rep,
+        periodStart: from,
+        periodEnd: to,
+        generatedAt: new Date().toISOString(),
+        metrics: {
+          newLeads,
+          enrolled,
+          noContactCount,
+          notContactedPct,
+          thisFees: { totalBilled: curB, totalPaid: curP },
+          prevFees: { totalBilled: prevB, totalPaid: prevP },
+          billedPct: prevB ? Math.round(((curB - prevB) / prevB) * 100) : null,
+          paidPct: prevP ? Math.round(((curP - prevP) / prevP) * 100) : null,
+          upcomingPayments,
+        },
+        aiSummary,
+        likelyToConfirm,
+        hotNotEnrolled,
+        respondedAfterFollowUp,
+        upcomingInstallments: instList.slice(0, 8),
+      };
+    }));
+
+    res.json({ success: true, mode, from, to, reports });
+  } catch (e) { console.error(e); res.status(500).json({ success: false, message: e.message }); }
 });
 
 module.exports = router;

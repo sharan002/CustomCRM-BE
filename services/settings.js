@@ -155,6 +155,45 @@ function sanitizePatch(p = {}) {
     if (isObj(p.ai.reviewMeeting)) out.ai.reviewMeeting = p.ai.reviewMeeting;
     if (isObj(p.ai.salesTraining)) out.ai.salesTraining = p.ai.salesTraining;
   }
+  if (isObj(p.dashboardLayout)) {
+    const cleanItems = (arr, allowed) => {
+      if (!Array.isArray(arr)) return undefined;
+      const seen = new Set();
+      const res = [];
+      for (const item of arr) {
+        const id = String(item?.id || "").trim();
+        if (!allowed.includes(id) || seen.has(id)) continue;
+        seen.add(id);
+        res.push({ id, enabled: item.enabled !== false });
+      }
+      return res;
+    };
+    const blocks = cleanItems(p.dashboardLayout.blocks, ["filter-bar", "kpi-grid", "lead-source", "top-products", "pipeline-matrix", "ai-summary"]);
+    const kpis = cleanItems(p.dashboardLayout.kpis, ["total", "temp-1", "temp-2", "due-today", "no-remarks", "responded", "overdue", "qualified"]);
+    const tabs = cleanItems(p.dashboardLayout.tabs, ["all", "unassigned", "reminders", "noRemarks", "won", "lost"]);
+    out.dashboardLayout = {
+      ...(blocks ? { blocks } : {}),
+      ...(kpis ? { kpis } : {}),
+      ...(tabs ? { tabs } : {}),
+    };
+  }
+  if (p.developerConfig && typeof p.developerConfig === "object") {
+    const dc = p.developerConfig;
+    const cleanStrList = (arr) => (Array.isArray(arr) ? [...new Set(arr.map((x) => String(x || "").trim()).filter(Boolean))] : undefined);
+    const outDc = {};
+    if (Array.isArray(dc.hiddenModules)) outDc.hiddenModules = cleanStrList(dc.hiddenModules);
+    if (Array.isArray(dc.moduleOrder)) outDc.moduleOrder = cleanStrList(dc.moduleOrder);
+    if (Array.isArray(dc.hiddenLeadTabs)) outDc.hiddenLeadTabs = cleanStrList(dc.hiddenLeadTabs);
+    if (dc.defaultPageSize !== undefined) outDc.defaultPageSize = Math.min(200, Math.max(10, Number(dc.defaultPageSize) || 50));
+    if (dc.permissions && typeof dc.permissions === "object") {
+      outDc.permissions = {
+        allowCsvExport: dc.permissions.allowCsvExport !== false,
+        allowBulkActions: dc.permissions.allowBulkActions !== false,
+        allowEditPhone: dc.permissions.allowEditPhone !== false,
+      };
+    }
+    out.developerConfig = outDc;
+  }
   return out;
 }
 

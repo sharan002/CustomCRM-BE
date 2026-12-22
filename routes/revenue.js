@@ -108,12 +108,25 @@ router.post("/leads/:id/deal/installments/:iid/unpay", auth, async (req, res) =>
 // Monthly billed / collected series + splits for charts.
 router.get("/revenue/summary", auth, async (req, res) => {
   try {
-    const year = Number(req.query.year) || Number(dateString().slice(0, 4));
+    const nowStr = dateString();
+    const year = Number(req.query.year) || Number(nowStr.slice(0, 4));
+    const monthParam = req.query.month ? Number(req.query.month) : 0; // 1..12 or 0 for full year
     const scope = req.user.role === "admin" ? {} : { assignedTo: req.user.username };
     const yStart = dayBounds(`${year}-01-01`).start, yEnd = dayBounds(`${year}-12-31`).end;
     const tz = require("../config/env").timezone;
 
-    const [collected, billed, byProduct, byRep] = await Promise.all([
+    let pStart = yStart, pEnd = yEnd;
+    if (monthParam >= 1 && monthParam <= 12) {
+      const mm = String(monthParam).padStart(2, "0");
+      const lastDay = new Date(Date.UTC(year, monthParam, 0)).getUTCDate();
+      pStart = dayBounds(`${year}-${mm}-01`).start;
+      pEnd = dayBounds(`${year}-${mm}-${String(lastDay).padStart(2, "0")}`).end;
+    }
+
+    const wonKeys = S.stageKeysOfType(await S.getSettings(), "won");
+    const periodMatch = { ...scope, $or: [{ pipeline: { $in: wonKeys } }, { "deal.value": { $gt: 0 } }], wonAt: { $gte: pStart, $lte: pEnd } };
+
+    const [collected, billed, byProductYear, byRepYear, periodAgg, prevMonthsRaw] = await Promise.all([
       Lead.aggregate([{ $match: { ...scope, "deal.installments.status": "Paid" } }, { $unwind: "$deal.installments" },
         { $match: { "deal.installments.status": "Paid", "deal.installments.paidAt": { $gte: yStart, $lte: yEnd } } },
         { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$deal.installments.paidAt", timezone: tz } }, amount: { $sum: "$deal.installments.amount" } } }]),
@@ -121,14 +134,62 @@ router.get("/revenue/summary", auth, async (req, res) => {
         { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$wonAt", timezone: tz } }, amount: { $sum: "$deal.value" }, deals: { $sum: 1 } } }]),
       Lead.aggregate([{ $match: { ...scope, "deal.value": { $gt: 0 }, wonAt: { $gte: yStart, $lte: yEnd } } }, { $group: { _id: { $ifNull: ["$product", ""] }, amount: { $sum: "$deal.value" }, deals: { $sum: 1 } } }, { $sort: { amount: -1 } }, { $limit: 15 }]),
       Lead.aggregate([{ $match: { ...scope, "deal.value": { $gt: 0 }, wonAt: { $gte: yStart, $lte: yEnd } } }, { $group: { _id: "$assignedTo", amount: { $sum: "$deal.value" }, deals: { $sum: 1 } } }, { $sort: { amount: -1 } }]),
+      Lead.aggregate([
+        { $match: periodMatch },
+        ...withTotals,
+        { $addFields: { _instCount: { $size: { $ifNull: ["$deal.installments", []] } } } },
+        { $facet: {
+          kpis: [{ $group: { _id: null, billed: { $sum: "$deal.value" }, paid: { $sum: "$_paid" }, pending: { $sum: "$_balance" }, installments: { $sum: "$_instCount" }, count: { $sum: 1 } } }],
+          bySource: [{ $group: { _id: { $ifNull: ["$source", "Unknown"] }, billed: { $sum: "$deal.value" }, paid: { $sum: "$_paid" }, pending: { $sum: "$_balance" }, count: { $sum: 1 } } }, { $sort: { paid: -1, billed: -1 } }],
+          byProduct: [{ $group: { _id: { $ifNull: ["$product", "General"] }, billed: { $sum: "$deal.value" }, paid: { $sum: "$_paid" }, pending: { $sum: "$_balance" }, count: { $sum: 1 } } }, { $sort: { billed: -1 } }, { $limit: 10 }],
+          byRep: [{ $group: { _id: { $ifNull: ["$assignedTo", "Unassigned"] }, billed: { $sum: "$deal.value" }, paid: { $sum: "$_paid" }, pending: { $sum: "$_balance" }, count: { $sum: 1 } } }, { $sort: { paid: -1, billed: -1 } }],
+        } },
+      ]),
+      (async () => {
+        const refMonth = monthParam >= 1 && monthParam <= 12 ? monthParam : Number(nowStr.slice(5, 7));
+        const out = [];
+        for (let i = 1; i <= 3; i++) {
+          const d = new Date(Date.UTC(year, refMonth - 1 - i, 1));
+          const py = d.getUTCFullYear();
+          const pm = d.getUTCMonth() + 1;
+          const pmm = String(pm).padStart(2, "0");
+          const last = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+          const s0 = dayBounds(`${py}-${pmm}-01`).start;
+          const e0 = dayBounds(`${py}-${pmm}-${String(last).padStart(2, "0")}`).end;
+          const [row] = await Lead.aggregate([
+            { $match: { ...scope, $or: [{ pipeline: { $in: wonKeys } }, { "deal.value": { $gt: 0 } }], wonAt: { $gte: s0, $lte: e0 } } },
+            ...withTotals,
+            { $addFields: { _instCount: { $size: { $ifNull: ["$deal.installments", []] } } } },
+            { $group: { _id: null, billed: { $sum: "$deal.value" }, paid: { $sum: "$_paid" }, pending: { $sum: "$_balance" }, installments: { $sum: "$_instCount" } } },
+          ]);
+          out.push({
+            month: `${py}-${pmm}`,
+            label: d.toLocaleDateString("en-US", { month: "long", timeZone: "UTC" }),
+            billed: money(row?.billed || 0),
+            paid: money(row?.paid || 0),
+            pending: money(row?.pending || 0),
+            installments: row?.installments || 0,
+          });
+        }
+        return out;
+      })(),
     ]);
+
     const months = Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`);
     const cm = Object.fromEntries(collected.map((x) => [x._id, x.amount]));
     const bm = Object.fromEntries(billed.map((x) => [x._id, x]));
-    res.json({ success: true, year,
+    const pAgg = periodAgg[0] || {};
+    const k = pAgg.kpis?.[0] || { billed: 0, paid: 0, pending: 0, installments: 0, count: 0 };
+
+    res.json({ success: true, year, month: monthParam,
+      kpis: { billed: money(k.billed), paid: money(k.paid), pending: money(k.pending), installments: k.installments || 0, count: k.count || 0 },
+      bySource: (pAgg.bySource || []).map((x) => ({ source: x._id || "Unknown", billed: money(x.billed), paid: money(x.paid), pending: money(x.pending), count: x.count })),
+      previousMonths: prevMonthsRaw,
+      periodByProduct: (pAgg.byProduct || []).map((x) => ({ product: x._id || "General", billed: money(x.billed), paid: money(x.paid), pending: money(x.pending), count: x.count })),
+      periodByRep: (pAgg.byRep || []).map((x) => ({ rep: x._id || "Unassigned", billed: money(x.billed), paid: money(x.paid), pending: money(x.pending), count: x.count })),
       monthly: months.map((m) => ({ month: m, collected: money(cm[m] || 0), billed: money(bm[m]?.amount || 0), deals: bm[m]?.deals || 0 })),
-      byProduct: byProduct.map((x) => ({ product: x._id || "—", amount: money(x.amount), deals: x.deals })),
-      byRep: byRep.map((x) => ({ rep: x._id || "Unassigned", amount: money(x.amount), deals: x.deals })) });
+      byProduct: byProductYear.map((x) => ({ product: x._id || "—", amount: money(x.amount), deals: x.deals })),
+      byRep: byRepYear.map((x) => ({ rep: x._id || "Unassigned", amount: money(x.amount), deals: x.deals })) });
   } catch (e) { console.error(e); res.status(500).json({ success: false, message: e.message }); }
 });
 

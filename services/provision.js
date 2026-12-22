@@ -8,6 +8,35 @@ const mailer = require("./mailer");
 
 const P = () => require("../models/platform");
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const STAGE_COLORS = ["#3b82f6", "#06b6d4", "#8b5cf6", "#f59e0b", "#f97316", "#ec4899", "#14b8a6", "#10b981", "#ef4444", "#94a3b8"];
+
+function inferStageType(label) {
+  if (/\b(irrelevant|junk|spam|invalid|fake|duplicate)\b/i.test(label)) return "junk";
+  if (/\b(lost|not interested|dropped|declined|cancelled|closed lost|rejected)\b/i.test(label)) return "lost";
+  if (/\b(won|enrolled|booked|completed|converted|closed won|paid|purchased|admitted)\b/i.test(label)) return "won";
+  return "open";
+}
+
+function buildStagesFromLabels(labels = []) {
+  const { slug } = require("./settings");
+  const clean = (Array.isArray(labels) ? labels : []).map((l) => String(l || "").trim()).filter(Boolean);
+  if (!clean.length) return null;
+  const seen = new Set();
+  const stages = [];
+  for (let i = 0; i < clean.length; i++) {
+    const label = clean[i];
+    let key = slug(label) || `stage-${i + 1}`;
+    if (seen.has(key)) key = `${key}-${i + 1}`;
+    seen.add(key);
+    const type = inferStageType(label);
+    const color = type === "won" ? "#10b981" : type === "lost" ? "#ef4444" : type === "junk" ? "#94a3b8" : STAGE_COLORS[i % (STAGE_COLORS.length - 3)];
+    stages.push({ key, label, color, type, metaEvent: type === "won" ? "Purchase" : "", notify: false });
+  }
+  if (!stages.some((s) => s.type === "won")) {
+    stages.push({ key: "won", label: "Won", color: "#10b981", type: "won", metaEvent: "Purchase", notify: false });
+  }
+  return stages;
+}
 
 function validate(b = {}) {
   const company = String(b.companyName || b.company || "").trim();
@@ -72,6 +101,26 @@ async function createWorkspace(input, { planKey, trialDays, source = "signup", i
       const defaults = buildDefaultSettings();
       await Settings.create({ key: "workspace", value: { ...defaults, brand: { ...defaults.brand, name: v.company, website: v.website }, onboarding: { completed: false } }, updatedBy: "system" });
       await S.getSettings({ fresh: true });
+      if (v.website) {
+        try {
+          const { analyzeWebsite } = require("./websiteAnalyzer");
+          const suggestions = await analyzeWebsite(v.website, { companyName: v.company });
+          if (suggestions) {
+            const patch = {};
+            const aiStages = buildStagesFromLabels(suggestions.pipelineStages);
+            if (aiStages) patch.stages = aiStages;
+            if (Array.isArray(suggestions.sources) && suggestions.sources.length) patch.sources = suggestions.sources;
+            if (suggestions.products) {
+              const items = String(suggestions.products).split(/[,;\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 20);
+              if (items.length) patch.products = items;
+            }
+            if (suggestions.industry) patch.brand = { ...defaults.brand, name: v.company, website: v.website, industry: suggestions.industry };
+            if (Object.keys(patch).length) await S.saveSettings(patch, "ai-website-setup");
+          }
+        } catch (err) {
+          console.warn("Website analysis during signup skipped:", err.message);
+        }
+      }
       // the workspace's own webhook verification code (used with the shared webhook address on the platform domain)
       await require("./connectors").saveValues({ WA_VERIFY_TOKEN: require("./secretBox").randomToken(18) }, { by: "system" });
       return User.create({
@@ -149,4 +198,4 @@ async function sendReset(req, { email, tenant, userId }) {
   });
 }
 
-module.exports = { validate, createWorkspace, dropWorkspace, issueToken, consumeToken, sendVerification, sendReset, appUrl, usernameFrom, uniqueSlug };
+module.exports = { validate, createWorkspace, dropWorkspace, issueToken, consumeToken, sendVerification, sendReset, appUrl, usernameFrom, uniqueSlug, buildStagesFromLabels };

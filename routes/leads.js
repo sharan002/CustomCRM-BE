@@ -47,6 +47,10 @@ router.post("/leads/query", auth, async (req, res) => {
       // Stats ignore the stage/temperature quick filters so the chips always show the full picture of the current search.
       const { stages, stageTypes, temperatures, ...rest } = filters || {};
       const baseQ = await buildLeadQuery({ filters: rest, search, view: view?.startsWith?.("stage:") ? "all" : view, user: req.user, settings });
+      const { dateString, dayBounds } = require("../services/time");
+      const today = dateString();
+      const { start: todayStart, end: todayEnd } = dayBounds(today);
+      const wonKeys = S.stageKeysOfType(settings, "won");
       const [r] = await Lead.aggregate([
         { $match: baseQ },
         { $facet: {
@@ -54,6 +58,11 @@ router.post("/leads/query", auth, async (req, res) => {
           byStage: [{ $group: { _id: "$pipeline", n: { $sum: 1 } } }],
           byTemperature: [{ $group: { _id: "$temperature", n: { $sum: 1 } } }],
           overdue: [{ $match: { reminder: { $lt: new Date(), $ne: null } } }, { $count: "n" }],
+          dueToday: [{ $match: { reminder: { $gte: todayStart, $lte: todayEnd } } }, { $count: "n" }],
+          upcoming: [{ $match: { reminder: { $gt: todayEnd } } }, { $count: "n" }],
+          noRemarks: [{ $match: { remarks: { $size: 0 } } }, { $count: "n" }],
+          responded: [{ $match: { "remarks.0": { $exists: true } } }, { $count: "n" }],
+          qualified: [{ $match: { pipeline: { $in: wonKeys } } }, { $count: "n" }],
         } },
       ]);
       stats = {
@@ -61,6 +70,11 @@ router.post("/leads/query", auth, async (req, res) => {
         byStage: Object.fromEntries((r?.byStage || []).map((x) => [x._id, x.n])),
         byTemperature: Object.fromEntries((r?.byTemperature || []).map((x) => [x._id || "", x.n])),
         overdueReminders: r?.overdue?.[0]?.n || 0,
+        dueToday: r?.dueToday?.[0]?.n || 0,
+        upcoming: r?.upcoming?.[0]?.n || 0,
+        noRemarks: r?.noRemarks?.[0]?.n || 0,
+        responded: r?.responded?.[0]?.n || 0,
+        qualified: r?.qualified?.[0]?.n || 0,
       };
     }
     res.json({ success: true, leads, total, page: pg, pages: Math.max(1, Math.ceil(total / lim)), limit: lim, stats });
@@ -147,10 +161,6 @@ router.put("/leads/:id", auth, async (req, res) => {
       lead.markModified("customFields");
       changed.push("customFields");
     }
-    if (b.temperature !== undefined) {
-      const t = S.findTemperature(s, b.temperature);
-      if (t !== lead.temperature) { const from = lead.temperature; lead.temperature = t; await L.logActivity({ lead, user: req.user.username, type: "temperature", from, to: t }); }
-    }
     if (b.reminder !== undefined) {
       lead.reminder = b.reminder ? new Date(b.reminder) : null;
       if (b.reminderNote !== undefined) lead.reminderNote = String(b.reminderNote || "");
@@ -233,7 +243,6 @@ router.post("/leads/bulk", auth, async (req, res) => {
     for (const lead of leads) {
       if (action === "stage") { await L.changeStage(lead, value, req.user.username); done++; }
       else if (action === "assign" && req.user.role === "admin") { await L.assignLead(lead, String(value || ""), req.user.username); done++; }
-      else if (action === "temperature") { lead.temperature = S.findTemperature(settings, value); await lead.save(); done++; }
       else if (action === "addTag") { lead.tags = [...new Set([...(lead.tags || []), String(value)])]; await lead.save(); done++; }
       else if (action === "removeTag") { lead.tags = (lead.tags || []).filter((t) => t !== String(value)); await lead.save(); done++; }
       else if (action === "delete" && req.user.role === "admin") { await lead.deleteOne(); done++; }
@@ -351,29 +360,68 @@ router.post("/leads/:id/summarize", auth, async (req, res) => {
 });
 
 // ── Lead groups (broadcast lists) ───────────────────────────────────────────
-router.get("/lead-groups", auth, async (req, res) => {
-  const groups = await LeadGroup.find().sort({ name: 1 }).lean();
-  res.json({ success: true, groups: groups.map((g) => ({ ...g, memberCount: g.members.length })) });
+const groupScope = (user) => user.role === "admin" ? {} : { createdBy: user.username };
+const missingGroup = (res) => res.status(404).json({ success: false, message: "Lead group not found" });
+const groupRoute = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => fail(res, e));
+const groupFilter = (req) => ({ _id: req.params.id, ...groupScope(req.user) });
+
+router.param("id", (req, res, next, id) => {
+  if (req.path.startsWith("/lead-groups/") && !isId(id)) return missingGroup(res);
+  next();
 });
-router.post("/lead-groups", auth, async (req, res) => {
-  if (!String(req.body.name || "").trim()) return res.status(400).json({ success: false, message: "Name required" });
-  const g = await LeadGroup.create({ name: String(req.body.name).trim(), description: req.body.description || "", createdBy: req.user.username, members: (req.body.leadIds || []).filter(isId) });
-  res.status(201).json({ success: true, group: g });
-});
-router.post("/lead-groups/:id/members", auth, async (req, res) => {
-  const ids = (req.body.leadIds || []).filter(isId);
-  const g = await LeadGroup.findByIdAndUpdate(req.params.id, { $addToSet: { members: { $each: ids } } }, { new: true });
-  res.json({ success: true, group: g });
-});
-router.delete("/lead-groups/:id", auth, async (req, res) => {
-  await LeadGroup.findByIdAndDelete(req.params.id);
+
+async function groupLeadIds(req) {
+  const ids = req.body?.leadIds ?? [];
+  if (!Array.isArray(ids) || ids.length > 200 || !ids.every((id) => typeof id === "string" && isId(id))) {
+    throw new L.LeadError("Supply up to 200 valid lead IDs");
+  }
+  const scope = req.user.role === "admin" ? {} : { assignedTo: req.user.username };
+  const leads = await Lead.find({ _id: { $in: ids }, ...scope }).select("_id").lean();
+  return leads.map(({ _id }) => _id);
+}
+
+router.get("/lead-groups", auth, groupRoute(async (req, res) => {
+  const groups = await LeadGroup.find(groupScope(req.user)).sort({ name: 1 }).select("-members").lean();
+  res.json({ success: true, groups });
+}));
+router.post("/lead-groups", auth, groupRoute(async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  if (!name || name.length > 100) return res.status(400).json({ success: false, message: "Enter a group name up to 100 characters" });
+  const members = await groupLeadIds(req);
+  const description = typeof req.body.description === "string" ? req.body.description.trim().slice(0, 500) : "";
+  const group = await LeadGroup.create({ name, description, createdBy: req.user.username, members });
+  res.status(201).json({ success: true, group });
+}));
+router.put("/lead-groups/:id", auth, groupRoute(async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  if (!name || name.length > 100) return res.status(400).json({ success: false, message: "Enter a group name up to 100 characters" });
+  const group = await LeadGroup.findOneAndUpdate(groupFilter(req), { $set: { name } }, { new: true });
+  if (!group) return missingGroup(res);
+  res.json({ success: true, group });
+}));
+router.post("/lead-groups/:id/members", auth, groupRoute(async (req, res) => {
+  const ids = await groupLeadIds(req);
+  const group = await LeadGroup.findOneAndUpdate(groupFilter(req), { $addToSet: { members: { $each: ids } } }, { new: true });
+  if (!group) return missingGroup(res);
   res.json({ success: true });
-});
-router.get("/lead-groups/:id/members", auth, async (req, res) => {
-  const g = await LeadGroup.findById(req.params.id).lean();
-  if (!g) return res.status(404).json({ success: false });
-  const leads = await Lead.find({ _id: { $in: g.members }, ...(req.user.role === "admin" ? {} : { assignedTo: req.user.username }) }).select("name phone pipeline assignedTo").lean();
-  res.json({ success: true, group: { _id: g._id, name: g.name }, leads });
-});
+}));
+router.delete("/lead-groups/:id/members/:leadId", auth, groupRoute(async (req, res) => {
+  if (!isId(req.params.leadId)) return res.status(400).json({ success: false, message: "Invalid lead ID" });
+  const result = await LeadGroup.updateOne(groupFilter(req), { $pull: { members: req.params.leadId } });
+  if (!result.matchedCount) return missingGroup(res);
+  res.json({ success: true });
+}));
+router.delete("/lead-groups/:id", auth, groupRoute(async (req, res) => {
+  const result = await LeadGroup.deleteOne(groupFilter(req));
+  if (!result.deletedCount) return missingGroup(res);
+  res.json({ success: true });
+}));
+router.get("/lead-groups/:id/members", auth, groupRoute(async (req, res) => {
+  const group = await LeadGroup.findOne(groupFilter(req)).lean();
+  if (!group) return missingGroup(res);
+  const scope = req.user.role === "admin" ? {} : { assignedTo: req.user.username };
+  const leads = await Lead.find({ _id: { $in: group.members }, ...scope }).select("name phone pipeline assignedTo").sort({ name: 1 }).lean();
+  res.json({ success: true, group: { _id: group._id, name: group.name }, leads });
+}));
 
 module.exports = router;

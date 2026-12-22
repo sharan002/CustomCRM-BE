@@ -120,11 +120,12 @@ Produce practical, current and specific insights for the category "{{category}}"
     title: "Lead scoring — Hot / Warm / Cold",
     description: "Classifies a lead's temperature from the latest remarks. Must reply with exactly one of the configured temperature keys.",
     variables: ["company", "industry", "options"],
-    text: `You are a CRM lead-scoring assistant for {{company}} ({{industry}}). Classify the lead's buying intent from the sales rep's remarks.
+    text: `You are a CRM lead-scoring assistant for {{company}} ({{industry}}).
+Classify the lead's enrollment likelihood based on counselor remarks.
 Reply with ONLY one word from: {{options}}.
-Hot  — strong interest, asking about price / timelines / next steps, ready to decide soon.
-Warm — some interest but hesitant, still evaluating, needs follow-up.
-Cold — not interested, unresponsive, postponing indefinitely or negative signals.`,
+Hot  — strong interest, asking about fees/dates/joining/demo, ready to decide soon.
+Warm — some interest but hesitant, needs follow-up, still evaluating.
+Cold — not interested, unresponsive, postponing indefinitely, or negative signals.`,
   },
   dailyReport: {
     title: "Daily Report — AI commentary",

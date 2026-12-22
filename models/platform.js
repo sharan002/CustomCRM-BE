@@ -138,11 +138,11 @@ const DEFAULT_PLATFORM_SETTINGS = {
 };
 
 const DEFAULT_PLANS = [
-  { key: "free", name: "Free", description: "For trying things out", price: 0, maxUsers: 2, maxLeads: 500, sort: 1,
-    features: { ai: false, whatsapp: true, metaAds: false, hr: false, attendance: false } },
-  { key: "starter", name: "Starter", description: "Small sales teams", price: 999, maxUsers: 5, maxLeads: 5000, sort: 2,
-    features: { ai: true, whatsapp: true, metaAds: false, hr: false, attendance: true } },
-  { key: "growth", name: "Growth", description: "Everything, for growing teams", price: 2999, maxUsers: 20, maxLeads: 50000, sort: 3,
+  { key: "starter", name: "Starter", description: "For small teams", price: 789, maxUsers: 3, maxLeads: 500, sort: 1,
+    features: { ai: true, whatsapp: true, metaAds: true, hr: false, attendance: false } },
+  { key: "growth", name: "Growth", description: "For growing businesses", price: 1189, maxUsers: 7, maxLeads: 1500, sort: 2,
+    features: { ai: true, whatsapp: true, metaAds: true, hr: false, attendance: true } },
+  { key: "scale", name: "Scale", description: "For multi-branch teams", price: 2189, maxUsers: 25, maxLeads: 5000, sort: 3,
     features: { ai: true, whatsapp: true, metaAds: true, hr: true, attendance: true } },
 ];
 
@@ -168,9 +168,23 @@ const EmailToken = model("EmailToken", emailTokenSchema, "emailtokens");
 async function ensureDefaults() {
   // build the unique indexes before anything is written (a brand-new platform database has none yet)
   await Promise.all([Tenant(), Plan(), PlatformAdmin(), Account(), PlatformConfig(), Audit(), EmailToken()].map((m) => m.init().catch((e) => console.warn(`index build (${m.modelName}):`, e.message))));
-  if (!(await Plan().estimatedDocumentCount())) {
+  const existing = await Plan().find({}).lean();
+  if (!existing.length) {
     await Plan().insertMany(DEFAULT_PLANS.map((p) => ({ ...p, currency: DEFAULT_PLATFORM_SETTINGS.currency })));
-    console.log("🏷  SaaS: default plans created (Free, Starter, Growth) — edit them in the admin panel");
+    console.log("🏷  SaaS: default plans created (Starter, Growth, Scale) — edit them in the admin panel");
+  } else {
+    const byKey = new Map(existing.map((p) => [p.key, p]));
+    const isLegacyDefaults =
+      existing.length === 3 &&
+      byKey.get("free")?.price === 0 &&
+      byKey.get("starter")?.price === 999 &&
+      byKey.get("growth")?.price === 2999 &&
+      !byKey.has("scale");
+    if (isLegacyDefaults) {
+      await Plan().deleteMany({ key: { $in: ["free", "starter", "growth"] } });
+      await Plan().insertMany(DEFAULT_PLANS.map((p) => ({ ...p, currency: DEFAULT_PLATFORM_SETTINGS.currency })));
+      console.log("🏷  SaaS: migrated legacy plans to Starter (₹789), Growth (₹1,189), Scale (₹2,189)");
+    }
   }
 }
 

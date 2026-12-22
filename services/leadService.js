@@ -84,7 +84,7 @@ async function createLead(input = {}, { by = "system", autoAssign = true, notify
     tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
     customFields: sanitizeCustomFields(s, input.customFields || {}),
     assignedTo, pipeline: stage.key, pipelineChangedAt: new Date(),
-    temperature: findTemperature(s, input.temperature),
+    temperature: "",
     reminder: input.reminder ? new Date(input.reminder) : null,
     leadgenId: input.leadgenId || null,
     ctwa: input.ctwa || undefined,
@@ -94,6 +94,7 @@ async function createLead(input = {}, { by = "system", autoAssign = true, notify
   if (input.remark) {
     lead.remarks.push({ remark: String(input.remark), by });
     await lead.save();
+    await scoreTemperature(lead._id);
   }
   await logActivity({ lead, user: by, type: "lead_created", to: assignedTo, note: lead.source });
   if (notify && assignedTo) notifyAssigned(lead, assignedTo, s).catch(() => {});
@@ -160,37 +161,59 @@ async function changeStage(lead, stageKeyOrLabel, by, { lostReason = "" } = {}) 
 }
 
 async function addRemark(lead, text, by) {
-  lead.remarks.push({ remark: String(text).trim(), by });
-  lead.lastInteracted = new Date();
-  lead.lastActivityAt = new Date();
+  const remarkTimestamp = new Date();
+  lead.remarks.push({ remark: String(text).trim(), by, timestamp: remarkTimestamp });
+  if (lead.reminder && lead.reminder < remarkTimestamp) {
+    lead.reminder = null;
+  }
+  lead.lastInteracted = remarkTimestamp;
+  lead.lastActivityAt = remarkTimestamp;
   await lead.save();
   await logActivity({ lead, user: by, type: "remark", note: text });
-  scoreTemperature(lead._id).catch(() => {});
+  await scoreTemperature(lead._id);
   return lead;
 }
 
-// AI Hot/Warm/Cold classification from the latest remarks (prompt editable in Settings).
+// AI Hot/Warm/Cold classification from the latest counselor remarks (prompt editable in Settings).
 async function scoreTemperature(leadId) {
-  if (!ai.isConfigured()) return null;
-  const s = await getSettings();
-  if (s.ai?.autoScore === false || !s.temperatures.length) return null;
-  const lead = await Lead.findById(leadId);
-  if (!lead || !lead.remarks.length) return null;
-  const recent = lead.remarks.slice(-5).map((r) => `[${new Date(r.timestamp).toISOString().slice(0, 10)}] ${r.remark}`).join("\n");
-  const options = s.temperatures.map((t) => t.label).join(", ");
-  const sys = await getPrompt("leadScoring", { options });
-  const raw = await ai.chat([
-    { role: "system", content: sys },
-    { role: "user", content: `Lead: ${lead.name}\nInterested in: ${lead.product || "n/a"}\nRecent remarks:\n${recent}\n\nClassify:` },
-  ], { temperature: 0.1, maxTokens: 6 });
-  const key = findTemperature(s, raw.replace(/[^\w ]/g, ""));
-  if (key && key !== lead.temperature) {
-    const from = lead.temperature;
-    lead.temperature = key;
-    await lead.save();
-    await logActivity({ lead, user: "ai", type: "temperature", from, to: key });
+  try {
+    if (!ai.isConfigured()) return null;
+    const s = await getSettings();
+    if (s.ai?.autoScore === false || !s.temperatures.length) return null;
+    const lead = await Lead.findById(leadId);
+    if (!lead || !lead.remarks.length) return null;
+    const recentRemarks = (lead.remarks || [])
+      .slice(-5)
+      .map((r) => `[${new Date(r.timestamp).toLocaleDateString("en-IN")}] ${r.remark}`)
+      .join("\n");
+    if (!recentRemarks.trim()) return null;
+    const options = s.temperatures.map((t) => t.label).join(", ");
+    const sys = await getPrompt("leadScoring", { options });
+    const raw = (await ai.chat([
+      { role: "system", content: sys },
+      {
+        role: "user",
+        content: `Lead: ${lead.name || "Unknown"}\nCourse Interest: ${lead.product || "Not specified"}\nRecent Counselor Remarks:\n${recentRemarks}\nClassify this lead:`,
+      },
+    ], { temperature: 0.2, maxTokens: 5 })).trim().toLowerCase();
+    const normalized = raw.replace(/[^\w ]/g, "");
+    let key = "";
+    if (normalized === "hot" || normalized === "warm" || normalized === "cold") {
+      key = findTemperature(s, normalized);
+    } else {
+      key = findTemperature(s, normalized);
+    }
+    if (key && key !== lead.temperature) {
+      const from = lead.temperature;
+      lead.temperature = key;
+      await lead.save();
+      await logActivity({ lead, user: "ai", type: "temperature", from, to: key });
+    }
+    return key || null;
+  } catch (err) {
+    console.error("AI remark status error:", err.message);
+    return null;
   }
-  return key;
 }
 
 module.exports = { logActivity, nextAssignee, createLead, assignLead, changeStage, addRemark, scoreTemperature, sanitizeCustomFields, LeadError, notifyAssigned };
